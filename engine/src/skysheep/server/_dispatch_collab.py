@@ -101,6 +101,14 @@ async def _h_team_takeover(backend: ServerBackend, params: dict, emit, local: bo
     return await backend.team_takeover(_team_scoped_params(backend, params, local))
 
 
+async def _h_team_worktree_check(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    return await backend.team_worktree_check(_team_scoped_params(backend, params, local))
+
+
+async def _h_team_worktree_merge(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    return await backend.team_worktree_merge(_team_scoped_params(backend, params, local))
+
+
 # 三期：频道回放（收队/重启后按 meta 里的 team_id 拉全量，归属校验在 backend）、
 # 建队模板（全局册：读各端可看，写仅本机——与子代理定义同姿态）、设置页配置卡
 # （仿 roundtable.get/save：读写均各端可用，改动只影响之后新建的团队）。
@@ -205,6 +213,8 @@ METHODS: dict[str, _WsMethod] = {
     "team.stop": _WsMethod(_h_team_stop),
     "team.deliver": _WsMethod(_h_team_deliver),
     "team.takeover": _WsMethod(_h_team_takeover),
+    "team.worktree_check": _WsMethod(_h_team_worktree_check),
+    "team.worktree_merge": _WsMethod(_h_team_worktree_merge, local_only=True),
     "team.log": _WsMethod(_h_team_log),
     "team.room": _WsMethod(_h_team_room),
     "team.template_list": _WsMethod(_h_team_template_list),

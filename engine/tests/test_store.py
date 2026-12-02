@@ -916,6 +916,8 @@ async def test_v13_migration_adds_project_removed_at_and_snippet_slash(tmp_path)
     conn.commit()
     conn.close()
 
+    from skysheep.session.store import SCHEMA_VERSION
+
     store = await SessionStore(db_file).connect()
     try:
         cur = await store._db.execute("PRAGMA table_info(projects)")
@@ -923,7 +925,7 @@ async def test_v13_migration_adds_project_removed_at_and_snippet_slash(tmp_path)
         cur = await store._db.execute("PRAGMA table_info(snippets)")
         assert "slash" in {row[1] for row in await cur.fetchall()}
         cur = await store._db.execute("PRAGMA user_version")
-        # v12 旧库补列后应盖当前版本号（v14：usage_log 三列 + automation_runs.tool_errors）
-        assert int((await cur.fetchone())[0]) == 14
+        # v12 旧库补列后应盖当前版本号（与 store.SCHEMA_VERSION 一致）
+        assert int((await cur.fetchone())[0]) == SCHEMA_VERSION
     finally:
         await store.close()

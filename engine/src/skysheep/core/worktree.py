@@ -154,3 +154,82 @@ def commit_all(worktree: Path, message: str) -> str:
         r = r2
     rid = _git(["rev-parse", "--short", "HEAD"], cwd=wt)
     return rid.stdout.strip() if rid.returncode == 0 else ""
+
+
+def inspect_worktree_branch(main_dir: Path, branch: str) -> dict:
+    """只读检查隔离分支相对主分支的提交数、改动文件与无副作用合并预检结果。
+
+    不改动主工作区或暂存区；git < 2.38 不支持 ``merge-tree --write-tree`` 时
+    如实标注 ``mergeable=None``，不瞎猜无冲突。
+    """
+    main_dir = Path(main_dir)
+    if not is_git_repo(main_dir):
+        return {
+            "branch": branch, "exists": False, "ahead_commits": 0,
+            "files_changed": [], "diff_stat": "", "mergeable": None,
+            "conflicts": [], "note": "当前目录不是 git 仓库",
+        }
+    ref = _git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=main_dir)
+    if ref.returncode != 0:
+        return {
+            "branch": branch, "exists": False, "ahead_commits": 0,
+            "files_changed": [], "diff_stat": "", "mergeable": None,
+            "conflicts": [], "note": f"分支 {branch} 尚无提交",
+        }
+    cnt = _git(["rev-list", "--count", f"HEAD..{branch}"], cwd=main_dir)
+    ahead = int(cnt.stdout.strip() or 0) if cnt.returncode == 0 and cnt.stdout.strip().isdigit() else 0
+    names_proc = _git(["diff", "--name-only", f"HEAD...{branch}"], cwd=main_dir)
+    files = [line.strip() for line in (names_proc.stdout or "").splitlines() if line.strip()]
+    stat_proc = _git(["diff", "--stat", f"HEAD...{branch}"], cwd=main_dir)
+    diff_stat = (stat_proc.stdout or "").strip()[:2000]
+    if ahead == 0:
+        return {
+            "branch": branch, "exists": True, "ahead_commits": 0,
+            "files_changed": [], "diff_stat": "", "mergeable": True,
+            "conflicts": [], "note": "该分支相对 HEAD 没有领先提交",
+        }
+    mt = _git(["merge-tree", "--write-tree", "HEAD", branch], cwd=main_dir)
+    mergeable: bool | None
+    conflicts: list[str] = []
+    note = ""
+    if mt.returncode == 0:
+        mergeable = True
+        note = f"可无冲突合并（领先 {ahead} 个提交，涉及 {len(files)} 个文件）"
+    elif "CONFLICT" in (mt.stdout or "") or "CONFLICT" in (mt.stderr or ""):
+        mergeable = False
+        for line in (mt.stdout or "").splitlines():
+            if "CONFLICT" in line:
+                conflicts.append(line.strip()[:200])
+        note = f"预检发现 {max(1, len(conflicts))} 处合并冲突，请先手动解决或逐文件复核"
+    else:
+        mergeable = None
+        note = "当前 git 版本不支持只读 merge-tree 预检，请人工 diff 后合并"
+    return {
+        "branch": branch, "exists": True, "ahead_commits": ahead,
+        "files_changed": files[:100], "diff_stat": diff_stat,
+        "mergeable": mergeable, "conflicts": conflicts[:20], "note": note,
+    }
+
+
+def merge_worktree_branch(
+    main_dir: Path, branch: str, *, message: str = "",
+) -> dict:
+    """在显式用户触发下把隔离分支合入当前主工作区（遇到脏工作区或冲突立即回滚）。"""
+    main_dir = Path(main_dir)
+    if not is_git_repo(main_dir):
+        raise RuntimeError(f"{main_dir} 不是 git 仓库")
+    st = _git(["status", "--porcelain"], cwd=main_dir)
+    if st.returncode == 0 and (st.stdout or "").strip():
+        raise RuntimeError("主工作区有未提交改动，请先提交或暂存后再合并隔离分支")
+    msg = (message or "").strip() or f"Merge {branch} from SkySheep team"
+    r = _git(["merge", "--no-ff", "-m", msg, branch], cwd=main_dir)
+    if r.returncode != 0:
+        _git(["merge", "--abort"], cwd=main_dir)
+        err = (r.stderr or r.stdout or "合并冲突").strip()[:400]
+        return {"merged": False, "conflict": True, "branch": branch, "error": err}
+    head = _git(["rev-parse", "--short", "HEAD"], cwd=main_dir)
+    return {
+        "merged": True, "conflict": False, "branch": branch,
+        "sha": head.stdout.strip() if head.returncode == 0 else "",
+        "note": f"已将 {branch} 合并进当前分支",
+    }

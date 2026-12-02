@@ -203,3 +203,5 @@ class TeamCfgView:
         self.redo_limit = _int_attr(base, "redo_limit", 2)
         self.stall_limit = _int_attr(base, "stall_limit", 2)
         self.cron_resume_limit = _int_attr(base, "cron_resume_limit", 1)
+        self.isolated_tasks = bool(getattr(base, "isolated_tasks", False))
+        self.max_parallel_members = max(1, _int_attr(base, "max_parallel_members", 1))

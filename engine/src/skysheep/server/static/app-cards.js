@@ -1391,6 +1391,63 @@ function buildTeamCard(roster, directorMode, director) {
   const residentBtn = tcEl("button", "tc-resident", "常驻");
   residentBtn.hidden = true;
   residentBtn.title = "常驻：定时团队任务触发时优先唤醒这支队伍（频道历史与工单板延续）而不是每次重建；再点一次解除";
+  const wtBtn = tcEl("button", "tc-wt-btn", "检查分支");
+  wtBtn.title = "检查隔离执行产生的工作区分支与合并状态（如已开启 isolated_tasks）";
+  const wtBox = tcEl("div", "tc-wt-box hidden");
+  wtBtn.onclick = async (e) => {
+    e.stopPropagation();
+    const t = curTab();
+    wtBtn.disabled = true;
+    try {
+      const r = await request("team.worktree_check", { session_id: t ? t.sid : undefined });
+      const branches = Array.isArray(r && r.branches) ? r.branches : [];
+      wtBox.innerHTML = "";
+      if (!branches.length) {
+        wtBox.classList.remove("hidden");
+        wtBox.appendChild(tcEl("div", "dim small", "当前团队还没有建立隔离 worktree 分支（未开启 isolated_tasks、非 git 仓库或尚无执行改动）。"));
+        return;
+      }
+      wtBox.classList.remove("hidden");
+      branches.forEach((b) => {
+        const line = tcEl("div", "tc-wt-row");
+        const info = tcEl("span", "tc-wt-info",
+          `${b.member} · ${b.branch}（领先 ${b.ahead_commits} 提交，${(b.files_changed || []).length} 文件）`
+          + (b.note ? ` · ${b.note}` : ""));
+        line.appendChild(info);
+        if (b.ahead_commits > 0 && !card.readonly) {
+          const mBtn = tcEl("button", "tt-op", "合并");
+          mBtn.type = "button";
+          mBtn.onclick = async () => {
+            if (!(await confirmModal(
+              `确定将队员「${b.member}」的分支 ${b.branch} 合并到当前工作区分支？`
+              + (b.mergeable === false ? "\n（预检提示存在冲突，如冲突会自动中止回滚）" : ""),
+              { title: "确认合并隔离分支", okLabel: "合并" }
+            ))) return;
+            mBtn.disabled = true;
+            try {
+              const mr = await request("team.worktree_merge", {
+                session_id: t ? t.sid : undefined,
+                member: b.member,
+              });
+              const res = (mr && mr.result) || {};
+              addNotice(res.merged ? `已合并分支 ${b.branch}` : `合并失败：${res.error || "存在冲突"}`);
+              wtBtn.click();
+            } catch (err) {
+              addNotice("合并失败: " + err.message);
+            } finally {
+              mBtn.disabled = false;
+            }
+          };
+          line.appendChild(mBtn);
+        }
+        wtBox.appendChild(line);
+      });
+    } catch (err) {
+      addNotice("检查分支失败: " + err.message);
+    } finally {
+      wtBtn.disabled = false;
+    }
+  };
   residentBtn.onclick = async (e) => {
     e.stopPropagation();
     const t = curTab();
@@ -1437,8 +1494,8 @@ function buildTeamCard(roster, directorMode, director) {
     }
   };
   const foot = tcEl("div", "tc-foot");
-  foot.append(saveTplBtn, residentBtn, takeoverBtn, resumeBtn, deliverBtn, stopBtn);
-  body.append(rosterEl, views.bar, boardEl, channelEl, foot);
+  foot.append(saveTplBtn, wtBtn, residentBtn, takeoverBtn, resumeBtn, deliverBtn, stopBtn);
+  body.append(rosterEl, views.bar, boardEl, channelEl, wtBox, foot);
   card.append(head, body);
   card._ui = {
     sub, status, fold, rosterEl, taskForm, channelEl, deliverBtn, stopBtn,
@@ -1483,30 +1540,86 @@ function buildTaskForm(card) {
   accept.placeholder = "验收标准（可选）";
   const add = tcEl("button", "tf-add", "登记工单");
   add.type = "button";
+  const extra = document.createElement("details");
+  extra.className = "tf-extra";
+  const sum = document.createElement("summary");
+  sum.textContent = "结构化选项（依赖 / 盲审隔离 / 文件边界 / 清单）";
+  const depsIn = document.createElement("input");
+  depsIn.type = "text";
+  depsIn.className = "tf-deps";
+  depsIn.placeholder = "依赖工单（逗号分隔，如 T1, T2）";
+  const depModeSel = document.createElement("select");
+  depModeSel.className = "tf-depmode";
+  [["all", "全部依赖完成"], ["any", "任一依赖完成"]].forEach(([v, t]) => {
+    const o = document.createElement("option");
+    o.value = v;
+    o.textContent = t;
+    depModeSel.appendChild(o);
+  });
+  const scopeIn = document.createElement("input");
+  scopeIn.type = "text";
+  scopeIn.className = "tf-scope";
+  scopeIn.placeholder = "改动边界路径（逗号分隔，如 src/api/, tests/）";
+  const checkIn = document.createElement("input");
+  checkIn.type = "text";
+  checkIn.className = "tf-checklist";
+  checkIn.placeholder = "单人步骤清单（分号分隔：1.修改 -> 2.测试 -> 3.修复）";
+  const ccIn = document.createElement("input");
+  ccIn.type = "text";
+  ccIn.className = "tf-cc";
+  ccIn.placeholder = "完成抄送（队员名，逗号分隔）";
+  const blindLbl = document.createElement("label");
+  blindLbl.className = "tf-blind-wrap";
+  const blindChk = document.createElement("input");
+  blindChk.type = "checkbox";
+  blindChk.className = "tf-blind";
+  blindLbl.append(blindChk, document.createTextNode(" 盲审隔离（不看他员频道讨论）"));
+  const extraBody = tcEl("div", "tf-extra-body");
+  extraBody.append(depsIn, depModeSel, scopeIn, checkIn, ccIn, blindLbl);
+  extra.append(sum, extraBody);
   add.onclick = async () => {
     const t = curTab();
     const text = title.value.trim();
     if (!text) { addNotice("工单标题不能为空"); return; }
     if (!assignee.value) { addNotice("还没有可指派的队员"); return; }
     add.disabled = true;
+    const splitComma = (v) => String(v || "").split(/[,，]/).map((s) => s.trim()).filter(Boolean);
+    const splitSemi = (v) => String(v || "").split(/[;；]/).map((s) => s.trim()).filter(Boolean);
     try {
-      const r = await request("team.task_add", {
+      const payload = {
         session_id: t.sid,
         title: text,
         assignee: assignee.value,
         type: type.value,
         accept: accept.value.trim(),
-      });
+        dep_mode: depModeSel.value || "all",
+        blind_context: !!blindChk.checked,
+      };
+      const depsList = splitComma(depsIn.value);
+      if (depsList.length) payload.deps = depsList;
+      const scopeList = splitComma(scopeIn.value);
+      if (scopeList.length) payload.scope_paths = scopeList;
+      const checkList = splitSemi(checkIn.value);
+      if (checkList.length) payload.checklist = checkList;
+      const ccList = splitComma(ccIn.value);
+      if (ccList.length) payload.cc_members = ccList;
+      const r = await request("team.task_add", payload);
       tcUpsertTask(card, r.task);
       title.value = "";
       accept.value = "";
+      depsIn.value = "";
+      scopeIn.value = "";
+      checkIn.value = "";
+      ccIn.value = "";
+      blindChk.checked = false;
+      depModeSel.value = "all";
     } catch (e) {
       addNotice("登记工单失败: " + e.message);
     } finally {
       add.disabled = false;
     }
   };
-  form.append(assignee, title, type, accept, add);
+  form.append(assignee, title, type, accept, add, extra);
   return form;
 }
 
@@ -1560,9 +1673,30 @@ function buildTaskRow(card, task) {
   meta.appendChild(tcEl("span", "tt-status", TEAM_TASK_STATUS_LABEL[task.status] || task.status));
   if (task.redo) meta.appendChild(tcEl("span", "tt-redo", `打回 ${task.redo} 次`));
   if ((task.deps || []).length) {
-    const dep = tcEl("span", "tt-deps", "依赖 " + task.deps.join("、"));
-    dep.title = "依赖工单全部完成后才能派发";
+    const modeTag = task.dep_mode === "any" ? "（任一）" : "";
+    const dep = tcEl("span", "tt-deps", "依赖 " + task.deps.join("、") + modeTag);
+    dep.title = task.dep_mode === "any" ? "任一前置工单完成后即可派发" : "依赖工单全部完成后才能派发";
     meta.appendChild(dep);
+  }
+  if (task.blind_context) {
+    const b = tcEl("span", "tt-badge", "盲审隔离");
+    b.title = "仅收总管/系统指令，屏蔽其余成员频道讨论";
+    meta.appendChild(b);
+  }
+  if ((task.scope_paths || []).length) {
+    const sp = tcEl("span", "tt-badge", "范围:" + task.scope_paths.slice(0, 2).join(","));
+    sp.title = "声明的工作边界路径：\n" + task.scope_paths.join("\n");
+    meta.appendChild(sp);
+  }
+  if ((task.checklist || []).length) {
+    const cl = tcEl("span", "tt-badge", `${task.checklist.length}步清单`);
+    cl.title = task.checklist.map((s, i) => `${i + 1}. ${s}`).join("\n");
+    meta.appendChild(cl);
+  }
+  if (task.result_summary) {
+    const rs = tcEl("span", "tt-badge", "已留摘要");
+    rs.title = "产出摘要（将自动注入下游依赖工单）：\n" + task.result_summary;
+    meta.appendChild(rs);
   }
   row.append(top, meta);
   // 终态/中断卡不再重建操作按钮（晚到的事件重画时也保持只读）
@@ -2158,20 +2292,33 @@ function teamMsgFinal(data) {
   tcUpsertMsg(card, data);
 }
 
-// team_task_updated 事件里没有 deps/accept：与行上记住的旧数据合并后再重画
+function tcMergeTaskEvent(prev, data) {
+  const base = prev || {};
+  return Object.assign({}, base, {
+    id: data.task_id, title: data.title, assignee: data.assignee,
+    type: data.type, status: data.status, redo: data.redo,
+    detail: data.detail !== undefined ? data.detail : base.detail,
+    source: data.source !== undefined ? data.source : base.source,
+    auto_dispatch: data.auto_dispatch !== undefined ? data.auto_dispatch : base.auto_dispatch,
+    deps: data.deps !== undefined ? data.deps : base.deps,
+    dep_mode: data.dep_mode !== undefined ? data.dep_mode : base.dep_mode,
+    blind_context: data.blind_context !== undefined ? data.blind_context : base.blind_context,
+    scope_paths: data.scope_paths !== undefined ? data.scope_paths : base.scope_paths,
+    checklist: data.checklist !== undefined ? data.checklist : base.checklist,
+    cc_members: data.cc_members !== undefined ? data.cc_members : base.cc_members,
+    result_summary: data.result_summary !== undefined ? data.result_summary : base.result_summary,
+    report_path: data.report_path !== undefined ? data.report_path : base.report_path,
+  });
+}
+
+// team_task_updated 事件与行上记住的旧数据合并后再重画
 function teamTaskUpdated(data) {
   const t = curTab();
   const card = (t && t.teamCard && t.teamCard.isConnected) ? t.teamCard : null;
   if (!card) return;
   const row = card._ui.boardList.querySelector(`[data-task="${data.task_id}"]`);
   const prev = (row && row._task) || {};
-  tcUpsertTask(card, Object.assign({}, prev, {
-    id: data.task_id, title: data.title, assignee: data.assignee,
-    type: data.type, status: data.status, redo: data.redo,
-    detail: data.detail !== undefined ? data.detail : prev.detail,
-    source: data.source !== undefined ? data.source : prev.source,
-    auto_dispatch: data.auto_dispatch !== undefined ? data.auto_dispatch : prev.auto_dispatch,
-  }));
+  tcUpsertTask(card, tcMergeTaskEvent(prev, data));
 }
 
 function teamFinished(data) {

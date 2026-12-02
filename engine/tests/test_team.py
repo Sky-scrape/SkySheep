@@ -2662,13 +2662,13 @@ def test_teamcfg_ws_roundtrip_clamp_and_hot_effect(home):
         q1 = recv_until(ws, "q1")
         assert q1["ok"], q1
         got = q1["result"]
-        assert set(got) == {"max_members", "member_timeout_s", "max_rounds",
-                            "redo_limit", "stall_limit", "cron_resume_limit",
-                            "isolated_tasks", "config_hint"}
+        assert set(got) == {"max_members", "max_parallel_members", "member_timeout_s",
+                            "max_rounds", "redo_limit", "stall_limit",
+                            "cron_resume_limit", "isolated_tasks", "config_hint"}
         assert got["isolated_tasks"] is False  # A1 隔离执行默认关
-        assert (got["max_members"], got["member_timeout_s"], got["max_rounds"],
-                got["redo_limit"], got["stall_limit"],
-                got["cron_resume_limit"]) == (3, 300, 40, 2, 2, 1)
+        assert (got["max_members"], got["max_parallel_members"], got["member_timeout_s"],
+                got["max_rounds"], got["redo_limit"], got["stall_limit"],
+                got["cron_resume_limit"]) == (3, 1, 300, 40, 2, 2, 1)
         assert isinstance(got["config_hint"], str) and got["config_hint"]
 
         # 越界收口：全部 clamp 进合法区间；字符串值 int 化

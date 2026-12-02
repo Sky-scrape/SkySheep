@@ -336,7 +336,7 @@ def test_collab_preview_team_fields_and_tools(home):
     assert result["roles_declared"] == 2
     assert result["effective_member_count"] == 2
     assert result["max_calls"] == 5 and result["max_seconds"] == 100
-    assert result["role_scoped"] is False and "不做逐成员隔离" in result["role_scope_note"]
+    assert result["role_scoped"] is True and "逐成员" in result["role_scope_note"]
     by_name = {(t["name"], t["command_prefix"]): t for t in result["tools"]}
     run_cmd = by_name[("run_command", "git status")]
     assert run_cmd["known"] is True and run_cmd["mode"] == "auto"

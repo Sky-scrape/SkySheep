@@ -23,10 +23,28 @@ _DEFAULT_REDO_LIMIT = 2
 TEAM_TITLE_MAX_CHARS = 180
 TEAM_ACCEPT_MAX_CHARS = 2_000
 TEAM_DETAIL_MAX_CHARS = 8_000
+TEAM_SUMMARY_MAX_CHARS = 1_200
+TEAM_SCOPE_PATHS_MAX = 16
+TEAM_CHECKLIST_MAX = 12
 
 # 快照回放（restore）接受的工单状态集：与状态机的节点一一对应
 #（TeamBoard._TRANSITIONS 的键集，模块级另立一份避免引用类体）
 _STATUS_VALUES = frozenset({"pending", "in_progress", "review", "done", "error"})
+_DEP_MODES = frozenset({"all", "any"})
+
+
+def _norm_str_list(items: list[str] | None, *, limit: int, max_len: int = 240) -> list[str]:
+    result: list[str] = []
+    for raw in items or []:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        text = text[:max_len]
+        if text not in result:
+            result.append(text)
+        if len(result) >= limit:
+            break
+    return result
 
 
 def _status_label(status: str) -> str:
@@ -54,6 +72,13 @@ class TeamTask:
     # 是否允许编排器自动派发：对抗发现转来的顾问工单要求用户显式派工，
     # 置 False 后只停在待办（自动循环的 _dispatch_ready 不会捡它）
     auto_dispatch: bool = True
+    dep_mode: str = "all"  # all（全部前置完成）| any（任一前置完成）
+    blind_context: bool = False  # 独立/盲审隔离：唤醒时不注入同组其余成员频道聊天
+    scope_paths: list[str] = field(default_factory=list)  # 声明文件/目录边界（用于并集冲突判定）
+    checklist: list[str] = field(default_factory=list)  # 单 Agent 闭环步骤清单（内化耦合步骤）
+    cc_members: list[str] = field(default_factory=list)  # 完成后结论抄送对象
+    result_summary: str = ""  # 最近一轮报告/交付摘要（自动注入下游依赖工单）
+    report_path: str = ""  # 若完整报告落盘，登记路径供下游按需续读
 
     def to_dict(self) -> dict:
         return {
@@ -62,6 +87,13 @@ class TeamTask:
             "status": self.status, "redo": self.redo, "created_at": self.created_at,
             "detail": self.detail, "source": dict(self.source),
             "auto_dispatch": self.auto_dispatch,
+            "dep_mode": self.dep_mode,
+            "blind_context": self.blind_context,
+            "scope_paths": list(self.scope_paths),
+            "checklist": list(self.checklist),
+            "cc_members": list(self.cc_members),
+            "result_summary": self.result_summary,
+            "report_path": self.report_path,
         }
 
 
@@ -121,10 +153,33 @@ class TeamBoard:
         ]
 
     def deps_satisfied(self, task: TeamTask) -> bool:
+        if not task.deps:
+            return True
+        if task.dep_mode == "any":
+            return any(
+                (dep := self._tasks.get(task_id)) is not None and dep.status == "done"
+                for task_id in task.deps
+            )
         return all(
             (dep := self._tasks.get(task_id)) is not None and dep.status == "done"
             for task_id in task.deps
         )
+
+    def dependency_artifacts(self, task: TeamTask) -> list[dict]:
+        """按声明顺序列出已完成前置工单的产出摘要与报告路径（供唤醒自动注入）。"""
+        artifacts: list[dict] = []
+        for task_id in task.deps:
+            dep = self._tasks.get(task_id)
+            if dep is None or dep.status != "done":
+                continue
+            artifacts.append({
+                "id": dep.id,
+                "title": dep.title,
+                "assignee": dep.assignee,
+                "result_summary": dep.result_summary,
+                "report_path": dep.report_path,
+            })
+        return artifacts
 
     def incomplete(self) -> list[TeamTask]:
         return [t for t in self._tasks.values() if t.status != "done"]
@@ -159,16 +214,29 @@ class TeamBoard:
                 created = float(raw.get("created_at") or 0.0)
             except (TypeError, ValueError):
                 redo, created = 0, 0.0
+            dep_mode_raw = str(raw.get("dep_mode") or "all").strip().lower()
+            dep_mode = dep_mode_raw if dep_mode_raw in _DEP_MODES else "all"
+            cc = [
+                m for m in _norm_str_list(raw.get("cc_members"), limit=12, max_len=80)
+                if m in self.members
+            ]
             restored.append(TeamTask(
                 id=task_id, title=title, assignee=assignee,
                 type=raw.get("type") if raw.get("type") in ("exec", "advisor") else "exec",
-                deps=dict.fromkeys(str(x) for x in raw.get("deps") or []),
+                deps=list(dict.fromkeys(str(x) for x in raw.get("deps") or [])),
                 accept=str(raw.get("accept") or ""),
                 status=status, redo=redo,
                 created_at=created or time.time(),
                 detail=str(raw.get("detail") or ""),
                 source=dict(raw["source"]) if isinstance(raw.get("source"), dict) else {},
                 auto_dispatch=bool(raw.get("auto_dispatch", True)),
+                dep_mode=dep_mode,
+                blind_context=bool(raw.get("blind_context", False)),
+                scope_paths=_norm_str_list(raw.get("scope_paths"), limit=TEAM_SCOPE_PATHS_MAX),
+                checklist=_norm_str_list(raw.get("checklist"), limit=TEAM_CHECKLIST_MAX),
+                cc_members=cc,
+                result_summary=str(raw.get("result_summary") or "")[:TEAM_SUMMARY_MAX_CHARS],
+                report_path=str(raw.get("report_path") or "")[:300],
             ))
             m = re.fullmatch(r"T(\d+)", task_id)
             if m:
@@ -189,6 +257,11 @@ class TeamBoard:
         accept: str = "", deps: list[str] | None = None,
         detail: str = "", source: dict | None = None,
         auto_dispatch: bool = True,
+        dep_mode: str = "all",
+        blind_context: bool = False,
+        scope_paths: list[str] | None = None,
+        checklist: list[str] | None = None,
+        cc_members: list[str] | None = None,
     ) -> TeamTask:
         title = (title or "").strip()
         if not title:
@@ -197,10 +270,19 @@ class TeamBoard:
             raise TeamError(f"指派对象「{assignee}」不在团队名册中")
         if type not in ("exec", "advisor"):
             raise TeamError(f"工单类型只能是 exec（执行型）或 advisor（顾问型），收到：{type}")
+        mode = str(dep_mode or "all").strip().lower()
+        if mode not in _DEP_MODES:
+            raise TeamError(f"依赖模式只能是 all 或 any，收到：{dep_mode}")
         dep_ids = [d for d in dict.fromkeys(deps or []) if d]
         for dep in dep_ids:
             if dep not in self._tasks:
                 raise TeamError(f"依赖的工单 {dep} 不存在")
+        cc_clean: list[str] = []
+        for member in _norm_str_list(cc_members, limit=12, max_len=80):
+            if member not in self.members:
+                raise TeamError(f"抄送对象「{member}」不在团队名册中")
+            if member != assignee:
+                cc_clean.append(member)
         self._counter += 1
         task = TeamTask(
             id=f"T{self._counter}", title=title[:TEAM_TITLE_MAX_CHARS],
@@ -210,8 +292,28 @@ class TeamBoard:
             detail=(detail or "")[:TEAM_DETAIL_MAX_CHARS],
             source=dict(source or {}),
             auto_dispatch=bool(auto_dispatch),
+            dep_mode=mode,
+            blind_context=bool(blind_context),
+            scope_paths=_norm_str_list(scope_paths, limit=TEAM_SCOPE_PATHS_MAX),
+            checklist=_norm_str_list(checklist, limit=TEAM_CHECKLIST_MAX),
+            cc_members=cc_clean,
         )
         self._tasks[task.id] = task
+        return task
+
+    def record_result(
+        self, task_id: str, summary: str = "", report_path: str = "",
+    ) -> TeamTask | None:
+        """记录工单最近一次成员产出摘要与可选报告路径，供下游依赖自动注入。"""
+        task = self._tasks.get(task_id)
+        if task is None:
+            return None
+        clean_summary = (summary or "").strip()
+        if clean_summary:
+            task.result_summary = clean_summary[:TEAM_SUMMARY_MAX_CHARS]
+        clean_path = (report_path or "").strip()
+        if clean_path:
+            task.report_path = clean_path[:300]
         return task
 
     def set_status(self, task_id: str, status: str) -> TeamTask:
@@ -227,12 +329,16 @@ class TeamBoard:
                 f"流转到「{_status_label(status)}」"
             )
         if status == "in_progress":
-            # 派工/打回/重派都要过依赖关：依赖未完成不派发（设计 §5）
-            waiting = [
-                dep for dep in task.deps
-                if (t := self._tasks.get(dep)) is None or t.status != "done"
-            ]
-            if waiting:
+            # 派工/打回/重派都要过依赖关：依赖未满足不派发（设计 §5；支持 all / any 门控）
+            if task.deps and not self.deps_satisfied(task):
+                if task.dep_mode == "any":
+                    raise TeamError(
+                        f"工单 {task_id} 需要任一前置依赖完成后才能派发（{'、'.join(task.deps)}）"
+                    )
+                waiting = [
+                    dep for dep in task.deps
+                    if (t := self._tasks.get(dep)) is None or t.status != "done"
+                ]
                 raise TeamError(
                     f"工单 {task_id} 的依赖工单未完成（{'、'.join(waiting)}），不能派发"
                 )

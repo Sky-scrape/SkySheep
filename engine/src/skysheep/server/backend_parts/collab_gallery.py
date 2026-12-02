@@ -31,13 +31,13 @@ from ...core.context import estimate_text_tokens
 from ...core.team_store import (
     TeamTemplate,
     TeamTemplateDirector,
-    TeamTemplateMember,
 )
 from ...security.gate import _RUN_COMMAND
 from ...tools.base import Safety, ToolRegistry
 from .collab_team_templates import (
     _CollabTeamTemplate,
     _CollabTeamTemplateBudget,
+    _CollabTeamTemplateMember,
 )
 
 
@@ -97,15 +97,23 @@ class CollabGalleryMixin:
         )
         roles = []
         for i, member in enumerate(template.members or []):
+            m_needs = str(getattr(member, "needs", "") or "").strip()
+            has_member_scope = m_needs in COLLAB_NEEDS
             roles.append({
                 "key": f"m{i}",
                 "name": member.name or f"成员{i + 1}",
                 "provider": member.provider,
                 "model": member.model,
                 "prompt": member.persona,
-                "needs": needs,
-                "tools_allow": list(tools_allow),
-                "tools_deny": list(tools_deny),
+                "needs": m_needs if has_member_scope else needs,
+                "tools_allow": (
+                    list(getattr(member, "tools_allow", []) or [])
+                    if has_member_scope else list(tools_allow)
+                ),
+                "tools_deny": (
+                    list(getattr(member, "tools_deny", []) or [])
+                    if has_member_scope else list(tools_deny)
+                ),
             })
         return {
             "name": template.name,
@@ -149,9 +157,12 @@ class CollabGalleryMixin:
                 model=aggregator.model if director_mode == "ai" else "",
             ),
             members=[
-                TeamTemplateMember(
+                _CollabTeamTemplateMember(
                     provider=role.provider, model=role.model,
                     name=role.name, persona=role.prompt,
+                    needs=role.needs,
+                    tools_allow=list(role.tools_allow),
+                    tools_deny=list(role.tools_deny),
                 )
                 for role in template.roles
             ],
@@ -616,9 +627,17 @@ class CollabGalleryMixin:
         if kind == "team":
             effective_count, dropped = self._preview_team_members(roles)
         elif kind == "adversarial":
-            effective_count = min(3, len(roles))
+            # 对抗三角色为 finder / investigator / advisor，额外以 finder_*/finder- 命名的角色
+            # 作为并行多发现者参与扫描
+            parallel_finders = [
+                r for r in roles[1:]
+                if str(r.get("key") or "").strip().startswith(("finder_", "finder-"))
+                or str(r.get("key") or "").strip() == "finder"
+            ]
+            other_roles = [r for r in roles if r not in parallel_finders]
+            effective_count = min(3, len(other_roles)) + len(parallel_finders)
             dropped = [
-                str(r.get("name") or "") for r in roles[3:]
+                str(r.get("name") or "") for r in other_roles[3:]
             ]
         else:
             effective_count, dropped = len(roles), []
@@ -631,7 +650,7 @@ class CollabGalleryMixin:
             debate = max(0, min(debate, 2))
             estimated_calls = len(roles) * (1 + debate) + 1
         elif kind == "adversarial":
-            estimated_calls = min(3, len(roles)) + 1
+            estimated_calls = effective_count + 1
         else:
             estimated_calls = int(budget.get("max_calls") or 0)
 
@@ -675,12 +694,14 @@ class CollabGalleryMixin:
             "tools": tools,
             "command_prefixes": command_prefixes,
             "always_confirm": always_confirm,
-            # 本期团队是团队级工具并集（team.py 每个成员共用同一 registry），
-            # 角色级 tools 只用于声明与预览；不宣称逐成员隔离
-            "role_scoped": False,
+            # 团队运行已启用逐成员工具表与独立 GrantedGate（仍受会话门兜底）；
+            # 圆桌/对抗全员纯文本无工具、上下文各自隔离。
+            "role_scoped": True,
             "role_scope_note": (
-                "工具按团队声明的并集生效；角色级 tools 用于声明与预览，"
-                "本期不做逐成员隔离"
+                "已启用逐成员工具与权限门隔离（各成员只见其角色声明的工具，"
+                "免确认写/命令前缀也只对对应成员生效，仍受会话门兜底）"
+                if kind == "team"
+                else "纯文本协作各角色均不挂载工具，视角与上下文彼此独立"
             ),
             "max_calls": int(budget.get("max_calls") or 0),
             "max_tokens": int(budget.get("max_tokens") or 0),

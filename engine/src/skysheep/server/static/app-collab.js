@@ -83,15 +83,19 @@ function collabTemplateFromTeam(t) {
   if (!roles.length) {
     // 原生 teams.json 形状：members → roles（persona 即提示词）
     (Array.isArray(src.members) ? src.members : []).forEach((m, i) => {
+      const mNeeds = needsOf(m && m.needs);
+      const hasMemberScope = !!mNeeds;
       roles.push({
         key: "m" + i,
         name: String((m && m.name) || "").trim() || `队员${i + 1}`,
         provider: String((m && m.provider) || ""),
         model: String((m && m.model) || ""),
         prompt: String((m && m.persona) || ""),
-        needs: needsOf(teamNeeds) || "read",
-        tools_allow: teamAllow.slice(),
-        tools_deny: teamDeny.slice(),
+        needs: mNeeds || needsOf(teamNeeds) || "read",
+        tools_allow: hasMemberScope && Array.isArray(m.tools_allow)
+          ? m.tools_allow.slice() : teamAllow.slice(),
+        tools_deny: hasMemberScope && Array.isArray(m.tools_deny)
+          ? m.tools_deny.slice() : teamDeny.slice(),
       });
     });
   }
@@ -408,6 +412,9 @@ function collabRenderRoleRow(role, index, kind) {
   const row = document.createElement("div");
   row.className = "collab-role-row";
   row.dataset.key = String((role && role.key) || ("r" + index));
+  const htVal = Number((role && role.history_turns) || 0) || 0;
+  const rAllow = Array.isArray(role && role.tools_allow) ? role.tools_allow.join(", ") : "";
+  const rDeny = Array.isArray(role && role.tools_deny) ? role.tools_deny.join(", ") : "";
   row.innerHTML =
     '<div class="collab-role-head">' +
     `<span class="collab-role-idx">${index + 1}</span>` +
@@ -423,6 +430,14 @@ function collabRenderRoleRow(role, index, kind) {
     ' placeholder="留空 = 自动挑选" value="' + escapeHtml(String((role && role.provider) || "")) + '"></label>' +
     '<label>模型<input class="collab-role-model" type="text" list="collab-model-options"' +
     ' placeholder="留空 = 服务默认模型" value="' + escapeHtml(String((role && role.model) || "")) + '"></label>' +
+    `<label class="collab-role-history-wrap${kind === "roundtable" ? "" : " hidden"}" title="圆桌单角色历史裁剪：0=沿用全局，-1=仅看当前提问（盲审防锚定），>0=最近N轮">历史轮数` +
+    `<input class="collab-role-history num-sm" type="number" min="-1" max="200" value="${htVal}" placeholder="0=全局,-1=零历史"></label>` +
+    "</div>" +
+    `<div class="collab-role-grid collab-role-tools-wrap${kind === "team" ? "" : " hidden"}">` +
+    '<label>角色允许工具<input class="collab-role-tools-allow" type="text" maxlength="1200"' +
+    ` placeholder="留空则回退下方团队工具" value="${escapeHtml(rAllow)}"></label>` +
+    '<label>角色禁止工具<input class="collab-role-tools-deny" type="text" maxlength="1200"' +
+    ` placeholder="优先于允许" value="${escapeHtml(rDeny)}"></label>` +
     "</div>" +
     '<label class="collab-role-prompt">提示词' +
     '<textarea rows="2" maxlength="4000" placeholder="这个角色负责什么、按什么标准交付">' +
@@ -461,6 +476,12 @@ function collabSyncKindUi(kind) {
     sel.disabled = kind !== "team";
     if (kind !== "team") sel.value = "read";
   });
+  form.querySelectorAll(".collab-role-history-wrap").forEach((el) => {
+    el.classList.toggle("hidden", kind !== "roundtable");
+  });
+  form.querySelectorAll(".collab-role-tools-wrap").forEach((el) => {
+    el.classList.toggle("hidden", kind !== "team");
+  });
   const toolsBox = form.querySelector("#collab-tpl-team-tools");
   if (toolsBox) toolsBox.classList.toggle("hidden", kind !== "team");
   const limits = form.querySelector("#collab-tpl-limits");
@@ -483,7 +504,8 @@ function collabSyncKindUi(kind) {
         '<span class="dim small">条；0 = 沿用 设置 · 对抗 的值</span></div>' +
         '<div class="toolcfg-row"><label>单角色超时</label>' +
         '<input id="collab-tpl-f-role-timeout" type="number" min="0" class="num-sm" value="0">' +
-        '<span class="dim small">秒；0 = 沿用配置</span></div>';
+        '<span class="dim small">秒；0 = 沿用配置</span></div>' +
+        '<p class="settings-hint collab-tpl-note">提示：若需多个独立「发现者」并行扫描后合并去重，可在角色键中使用 <code>finder_2</code>、<code>finder_sec</code> 等前缀。</p>';
     } else {
       limits.innerHTML = '<p class="settings-hint collab-tpl-note">团队忽略这组限额：' +
         '轮次上限由 设置 · 团队的「全局轮次上限」与下面的调用上限中较小的一个生效。</p>';
@@ -528,6 +550,7 @@ function collabDraftSignature(t) {
     roles: (Array.isArray(t.roles) ? t.roles : []).map((r) => [
       String(r.key || ""), String(r.name || ""), String(r.provider || ""),
       String(r.model || ""), String(r.prompt || ""), String(r.needs || ""),
+      Number(r.history_turns || 0) || 0,
       ...arr(r.tools_allow), "|", ...arr(r.tools_deny),
     ]),
     aggregator: t.aggregator || {},
@@ -862,10 +885,17 @@ function collabReadEditorForm() {
     const modelEl = row.querySelector(".collab-role-model");
     const promptEl = row.querySelector(".collab-role-prompt textarea");
     const needsEl = row.querySelector(".collab-role-needs");
+    const htEl = row.querySelector(".collab-role-history");
+    const rAllowEl = row.querySelector(".collab-role-tools-allow");
+    const rDenyEl = row.querySelector(".collab-role-tools-deny");
     // key 是模板内唯一键（后端校验必需且不许重复）：手改出来的重名在这里补序号
     let key = String(row.dataset.key || ("r" + i));
     if (usedKeys.has(key)) key = key + "_" + (i + 1);
     usedKeys.add(key);
+    const htRaw = htEl ? Number(String(htEl.value || "0").trim()) : 0;
+    const historyTurns = Number.isFinite(htRaw)
+      ? Math.max(-1, Math.min(200, Math.trunc(htRaw)))
+      : 0;
     return {
       key,
       name: String((nameEl && nameEl.value) || "").trim(),
@@ -873,15 +903,17 @@ function collabReadEditorForm() {
       model: String((modelEl && modelEl.value) || "").trim(),
       prompt: String((promptEl && promptEl.value) || "").trim(),
       needs: kind === "team" ? String((needsEl && needsEl.value) || "read") : "read",
-      tools_allow: [],
-      tools_deny: [],
+      history_turns: kind === "roundtable" ? historyTurns : 0,
+      tools_allow: kind === "team" && rAllowEl ? collabSplitTools(rAllowEl.value) : [],
+      tools_deny: kind === "team" && rDenyEl ? collabSplitTools(rDenyEl.value) : [],
     };
   });
   const teamTools = {
     allow: kind === "team" ? collabSplitTools(val("collab-tpl-f-tools-allow")) : [],
     deny: kind === "team" ? collabSplitTools(val("collab-tpl-f-tools-deny")) : [],
   };
-  if (kind === "team") collabAttachTeamTools(roles, teamTools.allow, teamTools.deny);
+  const anyRoleTools = kind === "team" && roles.some((r) => r.tools_allow.length || r.tools_deny.length);
+  if (kind === "team" && !anyRoleTools) collabAttachTeamTools(roles, teamTools.allow, teamTools.deny);
   if (collabEditorState) collabEditorState.teamTools = teamTools;
   return {
     name: val("collab-tpl-f-name"),
@@ -947,24 +979,30 @@ function collabTemplatePayload() {
   }
   if (t.kind === "team") {
     const tools = (collabEditorState && collabEditorState.teamTools) || { allow: [], deny: [] };
+    const allAllow = [...tools.allow];
+    const allDeny = [...tools.deny];
+    for (const r of t.roles) {
+      for (const a of (r.tools_allow || [])) if (!allAllow.includes(a)) allAllow.push(a);
+      for (const d of (r.tools_deny || [])) if (!allDeny.includes(d)) allDeny.push(d);
+    }
     let top = "read";
     for (const r of t.roles) {
       if ((COLLAB_NEEDS_ORDER[r.needs] || 0) > (COLLAB_NEEDS_ORDER[top] || 0)) top = r.needs;
     }
     // 只读团队只能声明只读工具：写/执行工具要求「可写」以上档位
-    const badTool = tools.allow.find((x) => !COLLAB_READONLY_TOOLS.has(String(x).split(":")[0]));
+    const badTool = allAllow.find((x) => !COLLAB_READONLY_TOOLS.has(String(x).split(":")[0]));
     if (top === "read" && badTool) {
       return fail("团队的整体权限是只读，只能声明只读工具；要挂写/执行工具，先把某个角色的权限改成「可写」或「可执行」", toolsEl);
     }
     // 反向检查：团队没挂任何工具，成员只能对话——提示并给一键挂默认工具，
     // 或显式点「仍然保存（只能对话）」再走校验
-    if (!tools.allow.length && !tools.deny.length && !collabEditorZeroAck) {
+    if (!allAllow.length && !allDeny.length && !collabEditorZeroAck) {
       const hint = collabShowZeroToolsHint();
       return fail("这支团队没有挂任何工具：成员只能对话（读不了文件、跑不了命令）。点上面的按钮挂默认工具，或选「仍然保存（只能对话）」", hint);
     }
     // 只对「允许」拦裸 run_command：deny 里写 run_command 是合法语义（整个工具禁用），
     // 后端 _normalize_tool_list 对 deny 也允许裸名
-    const bare = tools.allow.find((x) => x === "run_command");
+    const bare = allAllow.find((x) => x === "run_command");
     if (bare) {
       return fail("允许的工具里 run_command 必须写成 run_command:命令前缀（例如 run_command:git status），不能整个工具放行", toolsEl);
     }

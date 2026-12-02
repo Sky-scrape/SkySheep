@@ -340,6 +340,11 @@ CREATE TABLE IF NOT EXISTS relay_pairs (
     turn_no INTEGER NOT NULL DEFAULT 0,
     auto_alternate INTEGER NOT NULL DEFAULT 0,
     verify_handoff INTEGER NOT NULL DEFAULT 1,
+    handoff_mode TEXT NOT NULL DEFAULT 'align',
+    max_turns INTEGER NOT NULL DEFAULT 0,
+    shared_constraints TEXT NOT NULL DEFAULT '',
+    seed_context TEXT NOT NULL DEFAULT '',
+    final_summary TEXT NOT NULL DEFAULT '',
     revision INTEGER NOT NULL DEFAULT 0,
     error_json TEXT NOT NULL DEFAULT '{}',
     created_at REAL NOT NULL,
@@ -485,6 +490,12 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("usage_log", "tool_calls INTEGER NOT NULL DEFAULT 0"),
     ("usage_log", "tool_errors INTEGER NOT NULL DEFAULT 0"),
     ("usage_log", "failed INTEGER NOT NULL DEFAULT 0"),
+    # v15：relay_pairs 增交接模式、本组轮次上限、共同约束、主屏背景摘要与最终交付汇总
+    ("relay_pairs", "handoff_mode TEXT NOT NULL DEFAULT 'align'"),
+    ("relay_pairs", "max_turns INTEGER NOT NULL DEFAULT 0"),
+    ("relay_pairs", "shared_constraints TEXT NOT NULL DEFAULT ''"),
+    ("relay_pairs", "seed_context TEXT NOT NULL DEFAULT ''"),
+    ("relay_pairs", "final_summary TEXT NOT NULL DEFAULT ''"),
 )
 
 # 数据库结构版本：SCHEMA 或 _COLUMN_MIGRATIONS 每次变更时 +1。
@@ -514,10 +525,12 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
 # v14：usage_log 增 tool_calls / tool_errors / failed（轮级质量口径，用量页
 #     出「轮成功率 / 工具报错率」）；automation_runs 增 tool_errors（巡检
 #     看「带病跑完」）。
+# v15：relay_pairs 增 handoff_mode / max_turns / shared_constraints /
+#     seed_context / final_summary（接力结构化交付、盲审交接与汇总）。
 # 写入 PRAGMA user_version，用于降级检测——旧版程序打开新版库时，缺列补列
 # 只能「新版本向前兼容旧库」，反向没有保障（新列在新代码里可能有 NOT NULL
 # 语义，旧程序写出来的行会破约束）；拒绝打开并把后果说清楚，比静默写坏强。
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 
 class _SharedConnRetry:

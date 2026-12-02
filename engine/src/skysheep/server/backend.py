@@ -358,6 +358,7 @@ class QueuedTurn:
     grant: dict | None = None
     # 本机/远程客户端（入队时随发送固定）：决定引用注入的项目归属口径
     local: bool = True
+    share_session_context: bool = False
 
     def resolve(self, result: dict) -> None:
         if not self.fut.done():

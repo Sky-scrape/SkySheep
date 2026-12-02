@@ -564,6 +564,55 @@ def _phase_messages(system_text: str, history: list[Message], user_payload: str)
     return msgs
 
 
+_SEVERITY_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+
+
+def _finding_norm_key(text: str) -> str:
+    return re.sub(r"[\s\W_]+", "", (text or "").lower())[:80]
+
+
+def _merge_parallel_findings(batches: list[list[Finding]]) -> list[Finding]:
+    """合并多个并行发现者提出的问题：按位置+摘要去重并保留更高严重度与补充证据。"""
+    merged: list[Finding] = []
+    index_by_key: dict[tuple[str, str], int] = {}
+    for batch in batches:
+        for item in batch:
+            loc_key = (item.location or "").strip().lower()[:120]
+            desc_key = _finding_norm_key(item.description)
+            key = (loc_key, desc_key)
+            idx = index_by_key.get(key)
+            if idx is None and loc_key:
+                # 若同文件同片段只差措辞：当描述包含关系时也合并
+                for prev_i, prev in enumerate(merged):
+                    prev_loc = (prev.location or "").strip().lower()[:120]
+                    if prev_loc == loc_key:
+                        p_key = _finding_norm_key(prev.description)
+                        if p_key and desc_key and (p_key in desc_key or desc_key in p_key):
+                            idx = prev_i
+                            break
+            if idx is None:
+                copy = Finding(
+                    finding_id=f"F{len(merged) + 1}",
+                    category=item.category,
+                    severity=item.severity,
+                    location=item.location,
+                    description=item.description,
+                    evidence=item.evidence,
+                )
+                index_by_key[key] = len(merged)
+                merged.append(copy)
+            else:
+                cur = merged[idx]
+                if _SEVERITY_RANK.get(item.severity, 0) > _SEVERITY_RANK.get(cur.severity, 0):
+                    cur.severity = item.severity
+                if item.evidence and item.evidence not in cur.evidence:
+                    cur.evidence = (
+                        f"{cur.evidence}\n[补充视角] {item.evidence}".strip()
+                        if cur.evidence else item.evidence
+                    )
+    return merged
+
+
 async def run_adversarial(
     *,
     finder: MemberSpec,
@@ -580,6 +629,7 @@ async def run_adversarial(
     prompts: dict[str, str] | None = None,
     budget: RunBudget | None = None,
     finder_fallbacks: list[MemberSpec] | None = None,
+    extra_finders: list[MemberSpec] | None = None,
 ) -> AdversarialOutcome:
     """跑一整场对抗：发现 → 调查 → 建议 → 裁判。
 
@@ -640,81 +690,146 @@ async def run_adversarial(
         await emit(AdversarialFinished(status=status, summary=summary))
         return outcome
 
-    await emit(AdversarialStarted(roles=[
+    started_roles = [
         {"role": PHASE_FINDER,
          "provider": finder.provider_name, "model": finder.model},
+        *[
+            {"role": PHASE_FINDER,
+             "provider": ef.provider_name, "model": ef.model,
+             **({"name": ef.name} if ef.name else {})}
+            for ef in (extra_finders or [])
+        ],
         {"role": PHASE_INVESTIGATOR,
          "provider": investigator.provider_name, "model": investigator.model},
         {"role": PHASE_ADVISOR,
          "provider": advisor.provider_name if advisor else "",
          "model": advisor.model if advisor else ""},
         {"role": PHASE_JUDGE, "provider": judge_provider, "model": judge_model},
-    ]))
+    ]
+    await emit(AdversarialStarted(roles=started_roles))
 
     try:
-        # ---- 阶段一：发现者（穷尽式扫描） ----
-        await emit(AdversarialPhase(phase=PHASE_FINDER))
-        # 发现阶段是整场的硬前置（没有问题清单就没有后续），而自动挑选的
-        # 服务可能正好是坏 Key/连不上——按「同服务不重试、换服务试一次」的
-        # 原则给一次替补机会，别让一个坏配置把整场对抗判死。
-        finder_try: list[MemberSpec] = [finder]
-        if finder_fallbacks:
-            seen_pairs = {(finder.provider_name, finder.model)}
-            for cand in finder_fallbacks:
-                if cand is None or cand.provider is None:
-                    continue
-                pair = (cand.provider_name, cand.model)
-                # 同服务换模型也躲不开 Key/网关故障；只收不同服务的替补
-                if pair in seen_pairs or cand.provider_name == finder.provider_name:
-                    continue
-                seen_pairs.add(pair)
-                finder_try.append(cand)
-                break  # 只替补一次
-        data: dict | None = None
-        error = ""
-        attempt_error = ""
-        for attempt, cand in enumerate(finder_try):
-            if cand.provider is None:
-                error = cand.build_error or "模型服务不可用"
-                retryable = True
-            else:
-                data, error, u_in, u_out, u_cached = await _call_json(
-                    cand.provider,
-                    _phase_messages(_system(PHASE_FINDER, FINDER_SYSTEM), history,
-                                    FINDER_USER_TEMPLATE.format(target=target)),
-                    timeout_s, emit, label="发现者", expect_key="findings",
-                    budget=budget,
-                )
-                _usage_row(PHASE_FINDER, cand, u_in, u_out, u_cached)
-                if error == "cancelled":
-                    return await _finish("cancelled", "用户中止对抗审查（发现阶段）")
-                # 「换一个服务可能就好了」的错误才值得替补；JSON 格式错、
-                # 内容被拒这类换模型大概率重演，直接按失败隔离处理。
-                retryable = classify_error_text(error) in _FINDER_RETRY_CATEGORIES
-            if data is not None:
-                if attempt:
-                    finder = cand
-                    await emit(NoticeEvent(message=(
-                        f"发现者已换用 {cand.provider_name}/"
-                        f"{cand.model or '默认模型'} 完成本阶段。"
-                    )))
-                break
-            attempt_error = error
-            if attempt + 1 < len(finder_try) and retryable:
-                nxt = finder_try[attempt + 1]
-                await emit(NoticeEvent(message=(
-                    f"发现者 {cand.provider_name or '自动挑选'} 调用失败"
-                    f"（{error[:120]}），自动换用 {nxt.provider_name}"
-                    f"（{nxt.model or '默认模型'}）重试一次。"
-                )))
-                continue
-            break
-        if data is None:
-            outcome.error = f"发现阶段失败：{attempt_error or error}"
-            await emit(NoticeEvent(message=outcome.error + "；本场对抗无法继续。"))
-            return await _finish("error", outcome.error)
+        # ---- 阶段一：发现者（穷尽式扫描；支持多发现者并行视角 + 自动去重合并） ----
+        extra_list = [ef for ef in (extra_finders or []) if ef is not None]
+        if extra_list:
+            all_finders = [finder, *extra_list]
+            await emit(AdversarialPhase(
+                phase=PHASE_FINDER,
+                note=f"{len(all_finders)} 个发现视角并行独立扫描中…",
+            ))
+            sems = {
+                spec.provider_name: asyncio.Semaphore(2)
+                for spec in all_finders if spec.provider_name
+            }
 
-        findings = _parse_findings(data)
+            async def _run_finder_one(idx: int, cand: MemberSpec):
+                if cand.provider is None:
+                    return None, cand.build_error or "模型服务不可用", idx
+                sys_prompt = cand.prompt.strip() or _system(PHASE_FINDER, FINDER_SYSTEM)
+                label = cand.name or f"发现者#{idx + 1}"
+                sem = sems.get(cand.provider_name)
+                if sem is None:
+                    d, err, u_in, u_out, u_cached = await _call_json(
+                        cand.provider,
+                        _phase_messages(sys_prompt, history, FINDER_USER_TEMPLATE.format(target=target)),
+                        timeout_s, emit, label=label, expect_key="findings", budget=budget,
+                    )
+                else:
+                    async with sem:
+                        d, err, u_in, u_out, u_cached = await _call_json(
+                            cand.provider,
+                            _phase_messages(sys_prompt, history, FINDER_USER_TEMPLATE.format(target=target)),
+                            timeout_s, emit, label=label, expect_key="findings", budget=budget,
+                        )
+                _usage_row(PHASE_FINDER, cand, u_in, u_out, u_cached)
+                return d, err, idx
+
+            finder_results = await asyncio.gather(*(
+                _run_finder_one(i, spec) for i, spec in enumerate(all_finders)
+            ))
+            if any(err == "cancelled" for _d, err, _idx in finder_results):
+                return await _finish("cancelled", "用户中止对抗审查（发现阶段）")
+            parsed_batches: list[list[Finding]] = []
+            failed_notes: list[str] = []
+            for idx, (d, err, _idx) in enumerate(finder_results):
+                spec = all_finders[idx]
+                lbl = spec.name or f"{spec.provider_name}/{spec.model}" or f"视角{idx + 1}"
+                if d is not None:
+                    parsed_batches.append(_parse_findings(d))
+                else:
+                    failed_notes.append(f"{lbl}（{err[:80]}）")
+            if not parsed_batches:
+                outcome.error = f"发现阶段失败：{'；'.join(failed_notes)}"
+                await emit(NoticeEvent(message=outcome.error + "；本场对抗无法继续。"))
+                return await _finish("error", outcome.error)
+            if failed_notes:
+                await emit(NoticeEvent(
+                    message=f"部分发现视角失败，已汇总其余成功结果：{'；'.join(failed_notes)}"
+                ))
+            findings = _merge_parallel_findings(parsed_batches)
+        else:
+            await emit(AdversarialPhase(phase=PHASE_FINDER))
+            # 发现阶段是整场的硬前置（没有问题清单就没有后续），而自动挑选的
+            # 服务可能正好是坏 Key/连不上——按「同服务不重试、换服务试一次」的
+            # 原则给一次替补机会，别让一个坏配置把整场对抗判死。
+            finder_try: list[MemberSpec] = [finder]
+            if finder_fallbacks:
+                seen_pairs = {(finder.provider_name, finder.model)}
+                for cand in finder_fallbacks:
+                    if cand is None or cand.provider is None:
+                        continue
+                    pair = (cand.provider_name, cand.model)
+                    # 同服务换模型也躲不开 Key/网关故障；只收不同服务的替补
+                    if pair in seen_pairs or cand.provider_name == finder.provider_name:
+                        continue
+                    seen_pairs.add(pair)
+                    finder_try.append(cand)
+                    break  # 只替补一次
+            data: dict | None = None
+            error = ""
+            attempt_error = ""
+            for attempt, cand in enumerate(finder_try):
+                if cand.provider is None:
+                    error = cand.build_error or "模型服务不可用"
+                    retryable = True
+                else:
+                    data, error, u_in, u_out, u_cached = await _call_json(
+                        cand.provider,
+                        _phase_messages(_system(PHASE_FINDER, FINDER_SYSTEM), history,
+                                        FINDER_USER_TEMPLATE.format(target=target)),
+                        timeout_s, emit, label="发现者", expect_key="findings",
+                        budget=budget,
+                    )
+                    _usage_row(PHASE_FINDER, cand, u_in, u_out, u_cached)
+                    if error == "cancelled":
+                        return await _finish("cancelled", "用户中止对抗审查（发现阶段）")
+                    # 「换一个服务可能就好了」的错误才值得替补；JSON 格式错、
+                    # 内容被拒这类换模型大概率重演，直接按失败隔离处理。
+                    retryable = classify_error_text(error) in _FINDER_RETRY_CATEGORIES
+                if data is not None:
+                    if attempt:
+                        finder = cand
+                        await emit(NoticeEvent(message=(
+                            f"发现者已换用 {cand.provider_name}/"
+                            f"{cand.model or '默认模型'} 完成本阶段。"
+                        )))
+                    break
+                attempt_error = error
+                if attempt + 1 < len(finder_try) and retryable:
+                    nxt = finder_try[attempt + 1]
+                    await emit(NoticeEvent(message=(
+                        f"发现者 {cand.provider_name or '自动挑选'} 调用失败"
+                        f"（{error[:120]}），自动换用 {nxt.provider_name}"
+                        f"（{nxt.model or '默认模型'}）重试一次。"
+                    )))
+                    continue
+                break
+            if data is None:
+                outcome.error = f"发现阶段失败：{attempt_error or error}"
+                await emit(NoticeEvent(message=outcome.error + "；本场对抗无法继续。"))
+                return await _finish("error", outcome.error)
+
+            findings = _parse_findings(data)
         if len(findings) > max_findings:
             await emit(NoticeEvent(
                 message=f"发现者提出 {len(findings)} 条候选问题，超出单场上限"

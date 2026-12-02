@@ -88,11 +88,14 @@ from ...core.adversarial import stats as adversarial_stats
 from ...core.adversarial import usage_rows as adversarial_usage_rows
 from ...core.collab_budget import BudgetedProvider
 from ...core.collab_templates import (
+    COLLAB_NEEDS,
     CollabTemplate,
     RunBudget,
     TeamCfgView,
     collect_command_prefixes,
+    collect_role_command_prefixes,
     derive_needs,
+    effective_role_tool_entries,
     effective_tool_entries,
     is_builtin_template_name,
     validate_collab_template,
@@ -107,7 +110,6 @@ from ...core.team import (
     TeamMessageSink,
     TeamOrchestrator,
     TeamTemplateDirector,
-    TeamTemplateMember,
     validate_team_template_name,
 )
 from ...core.team_resident import ResidentTeamEntry
@@ -121,7 +123,11 @@ from ...security.gate import _RUN_COMMAND, GrantedGate, PermissionGate
 from ...textio import read_text_file, write_text_atomic
 from ...tools import ChangeRecorder, Safety, ToolRegistry
 from ._shared import EmitFn, _dump_emit, _strip_image_blocks
-from .collab_team_templates import _CollabTeamTemplate, _CollabTeamTemplateBudget
+from .collab_team_templates import (
+    _CollabTeamTemplate,
+    _CollabTeamTemplateBudget,
+    _CollabTeamTemplateMember,
+)
 
 if TYPE_CHECKING:
     # 循环引用的类型侧声明：backend_parts 不得运行期 import backend。该常量的
@@ -135,6 +141,35 @@ if TYPE_CHECKING:
 # team_active.json 里「已中断」记录的保留上限：团队运行时本就不跨进程恢复，
 # 这些记录只用于历史里的只读频道回放（凭 team_id 拉全量），按最近保留即可。
 _TEAM_INTERRUPTED_KEEP = 50
+
+
+def _filter_registry_for_needs(
+    full: ToolRegistry, names: list[str], needs: str,
+) -> ToolRegistry:
+    """按声明的工具名表与权限档（read / write / exec）裁剪只读/写/执行子集。"""
+    subset = full.subset(names)
+    if needs == "read":
+        return ToolRegistry([t for t in subset.all() if t.safety == Safety.READONLY])
+    if needs == "write":
+        return ToolRegistry(
+            [t for t in subset.all() if t.safety in (Safety.READONLY, Safety.WRITE)]
+        )
+    return subset
+
+
+def _session_seed_summary(history: list[Message], *, limit: int = 8) -> str:
+    """把会话建队前的近期问答压成简洁摘要（不含图片），供新建团队对齐背景。"""
+    lines: list[str] = []
+    for msg in (history or [])[-limit:]:
+        role = getattr(msg, "role", "")
+        if role not in ("user", "assistant"):
+            continue
+        text = " ".join(str(getattr(msg, "text", "") or "").split()).strip()
+        if not text:
+            continue
+        who = "用户" if role == "user" else "主助手"
+        lines.append(f"- {who}：{text[:240]}{'…' if len(text) > 240 else ''}")
+    return "\n".join(lines)[:1800]
 
 
 _ADV_VERDICT_LABELS = {"confirmed": "成立", "partial": "部分成立", "refuted": "推翻", "pending": "待定"}
@@ -483,7 +518,7 @@ class CollabBodyMixin:
         if chair_key is None:
             chair_key = (self.provider_name, self.provider_model)
 
-        def _add(name: str, model: str, role: str = "") -> None:
+        def _add(name: str, model: str, role: str = "", history_turns: int = 0) -> None:
             key = (name, model)
             if key in seen or len(seen) >= limit:
                 return
@@ -497,10 +532,12 @@ class CollabBodyMixin:
                     model=model or getattr(provider, "model", ""),
                     provider=provider,
                     role=role,
+                    history_turns=history_turns,
                 ))
             except Exception as e:  # noqa: BLE001 - 构建失败降级为错误成员卡片
                 specs.append(MemberSpec(
-                    provider_name=name, model=model, build_error=str(e)[:200], role=role,
+                    provider_name=name, model=model, build_error=str(e)[:200],
+                    role=role, history_turns=history_turns,
                 ))
 
         if members_params:
@@ -510,9 +547,13 @@ class CollabBodyMixin:
                     continue
                 model = str((m or {}).get("model", "") or "").strip()
                 role = str((m or {}).get("role", "") or "").strip()
+                try:
+                    ht = int((m or {}).get("history_turns") or 0)
+                except (TypeError, ValueError):
+                    ht = 0
                 if chair_in and (name, model) == chair_key:
                     continue
-                _add(name, model, role)
+                _add(name, model, role, ht)
         else:
             for name, model in self._auto_pool_services():
                 if chair_in and (name, model) == chair_key:
@@ -673,40 +714,54 @@ class CollabBodyMixin:
         # 去重（同一模型可身兼数角正是常态），其余角色回退到自动策略——无角色
         # 条目按序映射（chair 不回避：裁判与角色同服务是正常形态，不剔除）。
         explicit: dict[str, tuple[str, str]] = {}
+        extra_explicit_finders: list[tuple[str, str]] = []
         auto_params: list = []
         for m in members_params or []:
             entry = m if isinstance(m, dict) else {}
             role_key = str(entry.get("role", "") or "").strip()
             name = str(entry.get("provider", "") or "").strip()
-            if role_key in ("finder", "investigator", "advisor") and name \
-                    and role_key not in explicit:
-                explicit[role_key] = (name, str(entry.get("model", "") or "").strip())
+            model = str(entry.get("model", "") or "").strip()
+            if role_key in ("finder", "investigator", "advisor") and name:
+                if role_key not in explicit:
+                    explicit[role_key] = (name, model)
+                elif role_key == "finder":
+                    extra_explicit_finders.append((name, model))
             elif name:
                 auto_params.append(entry)
 
-        def _explicit_spec(name: str, model: str) -> MemberSpec:
+        def _explicit_spec(name: str, model: str, prompt: str = "", label: str = "") -> MemberSpec:
             try:
                 provider = self._build_member_provider(name, model)
                 return MemberSpec(
                     provider_name=name,
                     model=model or getattr(provider, "model", ""),
                     provider=provider,
+                    name=label,
+                    prompt=prompt,
                 )
             except Exception as e:  # noqa: BLE001 - 构建失败降级为错误角色卡
-                return MemberSpec(provider_name=name, model=model, build_error=str(e)[:200])
+                return MemberSpec(
+                    provider_name=name, model=model, build_error=str(e)[:200],
+                    name=label, prompt=prompt,
+                )
 
         # 模板的角色落位（带边界）：seat 0/1/2 = 发现/调查/建议。带 phase key
-        # 的角色优先归位；没有 phase key 的按出现顺序补空位；超过三个的角色
-        # 本期不参与（对抗只有三个角色），如实计入 dropped（preview 同口径）。
+        # 的角色优先归位；没有 phase key 的按出现顺序补空位；额外以 finder_*/finder-
+        # 命名的角色作为并行多发现者进入发现阶段（其余超编角色不参与）。
         tpl_seat_roles: dict[str, dict] = {}
+        tpl_parallel_finder_roles: list[dict] = []
         tpl_extra_roles: list[dict] = []
         for role in (tpl or {}).get("roles") or []:
             if not isinstance(role, dict):
                 continue
             key = str(role.get("key") or "").strip()
-            if key in (PHASE_FINDER, PHASE_INVESTIGATOR, PHASE_ADVISOR) \
-                    and key not in tpl_seat_roles:
-                tpl_seat_roles[key] = role
+            if key in (PHASE_FINDER, PHASE_INVESTIGATOR, PHASE_ADVISOR):
+                if key not in tpl_seat_roles:
+                    tpl_seat_roles[key] = role
+                elif key == PHASE_FINDER:
+                    tpl_parallel_finder_roles.append(role)
+            elif key.startswith(("finder_", "finder-")):
+                tpl_parallel_finder_roles.append(role)
             else:
                 tpl_extra_roles.append(role)
         for phase in (PHASE_FINDER, PHASE_INVESTIGATOR, PHASE_ADVISOR):
@@ -720,9 +775,13 @@ class CollabBodyMixin:
             phase not in tpl_seat_roles
             or not str((tpl_seat_roles[phase] or {}).get("provider") or "").strip()
             for phase in (PHASE_FINDER, PHASE_INVESTIGATOR, PHASE_ADVISOR)
+        ) or any(
+            not str(r.get("provider") or "").strip()
+            for r in tpl_parallel_finder_roles
         )
         specs_auto: list[MemberSpec] = []
         finder: MemberSpec | None = None
+        extra_finders: list[MemberSpec] = []
         investigator: MemberSpec | None = None
         advisor: MemberSpec | None = None
         try:
@@ -757,13 +816,12 @@ class CollabBodyMixin:
                 name = str(role.get("name") or "").strip()
                 provider_name = str(role.get("provider") or "").strip()
                 model = str(role.get("model") or "").strip()
+                prompt = str(role.get("prompt") or "").strip()
                 if provider_name:
-                    spec = _explicit_spec(provider_name, model)
-                    spec.name = name
-                    return spec
+                    return _explicit_spec(provider_name, model, prompt=prompt, label=name)
                 if not specs_auto:
                     return MemberSpec(
-                        name=name, provider_name="", model="",
+                        name=name, provider_name="", model="", prompt=prompt,
                         build_error="未指定模型且没有已配置 Key 的服务",
                     )
                 base = specs_auto[auto_cursor % len(specs_auto)]
@@ -771,12 +829,17 @@ class CollabBodyMixin:
                 return MemberSpec(
                     name=name, provider_name=base.provider_name, model=base.model,
                     provider=base.provider, build_error=base.build_error,
+                    prompt=prompt,
                 )
 
             finder = (
                 _template_role_spec(tpl_seat_roles[PHASE_FINDER])
                 if PHASE_FINDER in tpl_seat_roles else _role_spec(PHASE_FINDER)
             )
+            for pf_role in tpl_parallel_finder_roles:
+                extra_finders.append(_template_role_spec(pf_role))
+            for fn_name, fn_model in extra_explicit_finders:
+                extra_finders.append(_explicit_spec(fn_name, fn_model))
             investigator = (
                 _template_role_spec(tpl_seat_roles[PHASE_INVESTIGATOR])
                 if PHASE_INVESTIGATOR in tpl_seat_roles else _role_spec(PHASE_INVESTIGATOR)
@@ -796,7 +859,7 @@ class CollabBodyMixin:
                 agg_prompt = str(tpl_agg.get("prompt") or "").strip()
                 if agg_prompt:
                     prompts[PHASE_JUDGE] = agg_prompt
-            if all(s.provider is None for s in (finder, investigator, advisor)):
+            if all(s.provider is None for s in (finder, *extra_finders, investigator, advisor)):
                 await emit_ev(TurnFinished(stop_reason="error", iterations=1, duration_ms=_adv_ms()))
                 raise RuntimeError(
                     "对抗没有可用角色：请先在「设置 · 模型服务」配置 API Key，"
@@ -835,6 +898,7 @@ class CollabBodyMixin:
                 prompts=prompts,
                 budget=budget,
                 finder_fallbacks=finder_fallbacks,
+                extra_finders=extra_finders or None,
             )
         finally:
             # 角色与自动池未选中成员的临时 provider 随轮释放（包括提前报错路径）；
@@ -843,7 +907,7 @@ class CollabBodyMixin:
             release: list[Provider] = []
             for p in (
                 *(s.provider for s in specs_auto),
-                *(s.provider for s in (finder, investigator, advisor) if s is not None),
+                *(s.provider for s in (finder, *extra_finders, investigator, advisor) if s is not None),
                 template_judge,
             ):
                 if p is not None and id(p) not in seen_ids:
@@ -1262,6 +1326,10 @@ class CollabBodyMixin:
             provider_name = str(role.get("provider") or "").strip()
             model = str(role.get("model") or "").strip()
             prompt = str(role.get("prompt") or "").strip()
+            try:
+                history_turns = int(role.get("history_turns") or 0)
+            except (TypeError, ValueError):
+                history_turns = 0
             if provider_name:
                 try:
                     provider = self._build_member_provider(provider_name, model)
@@ -1270,12 +1338,14 @@ class CollabBodyMixin:
                         model=model or getattr(provider, "model", ""),
                         provider=provider,
                         role="", name=name, prompt=prompt,
+                        history_turns=history_turns,
                     ))
                 except Exception as e:  # noqa: BLE001 - 构建失败降级错误成员卡
                     specs.append(MemberSpec(
                         provider_name=provider_name, model=model,
                         build_error=str(e)[:200],
                         role="", name=name, prompt=prompt,
+                        history_turns=history_turns,
                     ))
                 continue
             if auto is None:
@@ -1287,6 +1357,7 @@ class CollabBodyMixin:
                     provider_name="", model="",
                     build_error="未指定模型且没有已配置 Key 的服务",
                     role="", name=name, prompt=prompt,
+                    history_turns=history_turns,
                 ))
                 continue
             src = auto[cursor % len(auto)]
@@ -1295,6 +1366,7 @@ class CollabBodyMixin:
                 provider_name=src.provider_name, model=src.model,
                 provider=src.provider, build_error=src.build_error,
                 role="", name=name, prompt=prompt,
+                history_turns=history_turns,
             ))
         return specs
 
@@ -1343,19 +1415,16 @@ class CollabBodyMixin:
                 pool.append(spec)
         return pool or list(auto or [])
 
-    def _template_team_specs(self, template: dict) -> list[TeamMemberSpec]:
-        """团队模板 → TeamMemberSpec：先补 model 再去重（与 _resolve_team_members
-        同口径），被（服务, 模型）重复合并掉的角色由调用方发 Notice。
-
-        模板的 provider 全空是常态（内置「团队·交付小组」就是）：此时实际
-        入册人数受已配置 Key 的服务数限制，重复角色在这里合并，而不是建队时
-        静默截断。
-        """
+    def _template_team_specs_with_roles(
+        self, template: dict,
+    ) -> tuple[list[TeamMemberSpec], dict[tuple[str, str], dict]]:
+        """团队模板 → (TeamMemberSpec 列表, (provider, model) -> 角色 dict 映射)。"""
         roles = (template or {}).get("roles") or []
         auto: list[MemberSpec] | None = None
         cursor = 0
         specs: list[TeamMemberSpec] = []
         seen: set[tuple[str, str]] = set()
+        role_by_key: dict[tuple[str, str], dict] = {}
         skipped_providers: list[Provider] = []
         for role in roles:
             if not isinstance(role, dict):
@@ -1408,6 +1477,7 @@ class CollabBodyMixin:
                 continue  # 与 team.py 的 (服务, 模型) 同键去重一致（含空键）
             seen.add(key)
             specs.append(spec)
+            role_by_key[key] = role
         kept_ids = {id(s.provider) for s in specs if s.provider is not None}
         unused: list[Provider] = []
         seen_unused: set[int] = set()
@@ -1417,6 +1487,11 @@ class CollabBodyMixin:
                 unused.append(p)
         if unused:
             self._release_turn_providers(unused)
+        return specs, role_by_key
+
+    def _template_team_specs(self, template: dict) -> list[TeamMemberSpec]:
+        """团队模板 → TeamMemberSpec（兼容既有调用点）。"""
+        specs, _role_by_key = self._template_team_specs_with_roles(template)
         return specs
 
     @staticmethod
@@ -1434,28 +1509,53 @@ class CollabBodyMixin:
     def _team_registry_for_template(
         self, full: ToolRegistry, template: dict,
     ) -> ToolRegistry:
-        """按模板的 team 级工具并集 + needs 上限裁剪执行型工具表。
-
-        这是**可见性**筛选，不是安全边界（团队每个成员共用同一 registry，
-        本期不做逐成员隔离）：真正的放行/拦截仍由 GrantedGate / 会话门判定。
-        needs=read 只留 READONLY；needs=write 只留 READONLY + WRITE；
-        needs=exec 才可能把 DANGEROUS 工具挂上（run_command 仍只在命令前缀
-        命中时由 GrantedGate 放行，delete_file 等永远逐次确认）。
-        """
+        """按模板声明并集 + needs 裁剪团队默认工具表（同时为每个成员再按角色细化）。"""
         needs = derive_needs((template or {}).get("roles") or [])
         entries = effective_tool_entries((template or {}).get("roles") or [])
         names = [entry.split(":", 1)[0] for entry in entries]
-        subset = full.subset(names)
-        if needs == "read":
-            return ToolRegistry(
-                [t for t in subset.all() if t.safety == Safety.READONLY]
+        return _filter_registry_for_needs(full, names, needs)
+
+    @staticmethod
+    def _team_role_scope(
+        full: ToolRegistry,
+        role: dict,
+        *,
+        base_gate: PermissionGate | None,
+        grant_scope: str,
+        read_only: bool,
+        member_name: str,
+    ) -> tuple[ToolRegistry, PermissionGate | GrantedGate | None]:
+        """按单角色 needs / tools_allow / tools_deny 构造隔离工具表与运行级授权门。"""
+        role_needs = str(role.get("needs") or "read").strip()
+        if role_needs not in COLLAB_NEEDS:
+            role_needs = "read"
+        entries = effective_role_tool_entries(role)
+        names = [entry.split(":", 1)[0] for entry in entries]
+        eff_needs = "read" if read_only else role_needs
+        reg = _filter_registry_for_needs(full, names, eff_needs)
+
+        if base_gate is None:
+            return reg, None
+        if read_only:
+            return reg, GrantedGate(
+                base_gate, allowed_tools=(), command_prefixes=(),
+                run_id=uuid4().hex[:12],
+                label=f"成员「{member_name}」只读运行",
             )
-        if needs == "write":
-            return ToolRegistry(
-                [t for t in subset.all()
-                 if t.safety in (Safety.READONLY, Safety.WRITE)]
+        if grant_scope == "run":
+            allowed_tools = [
+                base for entry in entries
+                if (base := entry.split(":", 1)[0]) != _RUN_COMMAND
+            ] if role_needs in ("write", "exec") else []
+            prefixes = collect_role_command_prefixes(role) if role_needs == "exec" else []
+            return reg, GrantedGate(
+                base_gate,
+                allowed_tools=allowed_tools,
+                command_prefixes=prefixes,
+                run_id=uuid4().hex[:12],
+                label=f"成员「{member_name}」",
             )
-        return subset
+        return reg, base_gate
 
     def _team_budget_check(
         self, run_budget: RunBudget | None = None,
@@ -1628,10 +1728,11 @@ class CollabBodyMixin:
                         'director_mode="ai" 需要指定担任总管的模型服务（director.provider）'
                     )
                 director = _build_director(d_provider, d_model)
-            specs = (
-                self._template_team_specs(tpl)
-                if tpl is not None else self._resolve_team_members(members_params)
-            )
+            role_by_key: dict[tuple[str, str], dict] = {}
+            if tpl is not None:
+                specs, role_by_key = self._template_team_specs_with_roles(tpl)
+            else:
+                specs = self._resolve_team_members(members_params)
             if tpl is not None:
                 declared = len([r for r in (tpl.get("roles") or []) if isinstance(r, dict)])
                 if len(specs) < declared:
@@ -1744,6 +1845,17 @@ class CollabBodyMixin:
             orch.collab_budget = run_budget
             orch.collab_tokens = tokens
             await orch.create_team(specs)  # TeamStarted 在这里发出；超上限截断发 Notice
+            if tpl is not None:
+                for rspec in orch.roster:
+                    role_dict = role_by_key.get((rspec.provider_name, rspec.model))
+                    if role_dict is None:
+                        continue
+                    r_reg, r_gate = self._team_role_scope(
+                        full_registry, role_dict,
+                        base_gate=gate, grant_scope=grant_scope,
+                        read_only=read_only, member_name=rspec.name,
+                    )
+                    orch.set_member_scope(rspec.name, registry=r_reg, gate=r_gate)
         except BaseException:
             # 建队中途失败/取消：释放已构造的成员与 AI 总管 provider，防止连接池泄漏
             cleanup = [
@@ -1786,6 +1898,7 @@ class CollabBodyMixin:
         template_name: str = "",
         template: dict | None = None, grant: dict | None = None,
         local: bool = True,
+        share_session_context: bool = False,
     ) -> dict:
         """团队轮主体：用户消息进团队频道 → 总管推进（成员唤醒 / 自动闭环）。
 
@@ -1817,11 +1930,9 @@ class CollabBodyMixin:
 
         # 远程驱动已有团队：GrantedGate 是建队时按「本机用户点了本次运行免
         # 确认」发的，不能由后续远程消息继续搭乘（审查 finding 6）。永久
-        # 收回为内部门逐次确认（fail-closed；本机要恢复免确认需重新建队）。
+        # 收回团队级与逐成员的运行级授权为内部门逐次确认（fail-closed）。
         if orch is not None and not local:
-            team_gate = getattr(orch, "_gate", None)
-            if isinstance(team_gate, GrantedGate):
-                orch.set_gate(object.__getattribute__(team_gate, "_inner"))
+            if orch.revoke_grants():
                 await emit_ev(NoticeEvent(
                     message="本次由远程连接操作该团队，模板的免确认授权已收回，"
                             "后续操作改为逐次确认。"
@@ -1907,6 +2018,7 @@ class CollabBodyMixin:
         agent.history.append(Message.user(text, images))
 
         try:
+            just_created = orch is None
             if orch is None:
                 if not allow_create:
                     # 理论不可达（pipeline 入口保证 team 或活动团队至少一个成立）
@@ -1937,6 +2049,10 @@ class CollabBodyMixin:
                 # 会把在飞轮的用量挪进本轮早已冲刷完的账本——保持不重绑。
                 if not orch.loop_running:
                     orch._emit = team_emit
+            seed_summary = (
+                _session_seed_summary(agent.history[:-1])
+                if just_created and share_session_context else ""
+            )
             if orch.director_mode == "ai":
                 # 总管不挂文件工具：用户点名的项目文件在这里只读预取进总管
                 # 下一轮唤醒（与圆桌/对抗同一套 _preload_mentioned_files）。
@@ -1949,10 +2065,14 @@ class CollabBodyMixin:
                         )
                     except Exception:  # noqa: BLE001 - 预取失败不拦团队轮
                         director_context = ""
+                if seed_summary:
+                    seed_block = f"【建队前会话背景摘要（按用户选择带入）】\n{seed_summary}"
+                    director_context = (
+                        f"{seed_block}\n\n{director_context}" if director_context else seed_block
+                    )
                 if director_context:
                     await emit_ev(NoticeEvent(message=(
-                        "团队总管没有文件工具：已把你点名的项目文件（只读）带给总管，"
-                        "最多 3 个，过长会截取；频道里仍是你的原文。"
+                        "团队总管没有文件工具：已带入前置背景/点名项目文件只读上下文（不进频道）。"
                     )))
                 if orch.loop_running:
                     # 循环推进中的插话：只进频道并排进总管下一轮（最高优先级段），
@@ -1966,6 +2086,12 @@ class CollabBodyMixin:
                         text, images=images, director_context=director_context,
                     )
             else:
+                if seed_summary:
+                    seed_msg = orch.channel.post(
+                        "system", to_member="all", msg_kind="system",
+                        text=f"【建队前会话背景摘要（按用户选择带入）】\n{seed_summary}",
+                    )
+                    await orch._emit_message(seed_msg)
                 result = await orch.handle_user_message(text, images=images)
         except asyncio.CancelledError:
             # 用户停止：半截发言已在编排器里 shield 定稿进频道（seq 复用无空洞）。
@@ -2229,6 +2355,14 @@ class CollabBodyMixin:
             "detail": str(task.get("detail") or ""),
             "source": dict(task.get("source") or {}),
             "auto_dispatch": bool(task.get("auto_dispatch") or False),
+            "deps": list(task.get("deps") or []),
+            "dep_mode": str(task.get("dep_mode") or "all"),
+            "blind_context": bool(task.get("blind_context") or False),
+            "scope_paths": list(task.get("scope_paths") or []),
+            "checklist": list(task.get("checklist") or []),
+            "cc_members": list(task.get("cc_members") or []),
+            "result_summary": str(task.get("result_summary") or ""),
+            "report_path": str(task.get("report_path") or ""),
         }
         for ws_emit in list(self.ws_emitters):
             try:
@@ -2264,12 +2398,21 @@ class CollabBodyMixin:
         sid, orch = self._team_for(params)
         self._rebind_team_oob_emit(sid, orch)
         deps = params.get("deps")
+        scopes = params.get("scope_paths")
+        checklist = params.get("checklist")
+        cc = params.get("cc_members")
         task = await orch.task_add(
             str(params.get("title", "")),
             str(params.get("assignee", "")),
             type=str(params.get("type") or "exec"),
             accept=str(params.get("accept", "") or ""),
             deps=[str(d) for d in deps] if isinstance(deps, list) else None,
+            detail=str(params.get("detail", "") or ""),
+            dep_mode=str(params.get("dep_mode") or "all"),
+            blind_context=bool(params.get("blind_context", False)),
+            scope_paths=[str(x) for x in scopes] if isinstance(scopes, list) else None,
+            checklist=[str(x) for x in checklist] if isinstance(checklist, list) else None,
+            cc_members=[str(x) for x in cc] if isinstance(cc, list) else None,
         )
         await self._push_team_task_event(sid, task)
         return {"task": task}
@@ -2446,6 +2589,22 @@ class CollabBodyMixin:
             "team": result["snapshot"]["team"],
         }
 
+    async def team_worktree_check(self, params: dict) -> dict:
+        """team.worktree_check：只读检查隔离工作区分支的提交、改动文件与无冲突合并预检。"""
+        _sid, orch = self._team_for(params)
+        return {"branches": orch.inspect_worktrees()}
+
+    async def team_worktree_merge(self, params: dict) -> dict:
+        """team.worktree_merge：本机用户显式合并指定成员的隔离工作区分支。"""
+        sid, orch = self._team_for(params)
+        self._rebind_team_oob_emit(sid, orch)
+        member = str(params.get("member", "") or "").strip()
+        if not member:
+            raise TeamError("请指定要合并分支的队员名（member）")
+        res = await orch.merge_worktree(member)
+        self._persist_team_state()
+        return {"result": res, "team": orch.snapshot()["team"]}
+
     # ---- 团队设置（设置 · 团队）：读回当前值 → 编辑 → 保存后热生效 ----
 
     def team_config_detail(self) -> dict:
@@ -2453,6 +2612,7 @@ class CollabBodyMixin:
         t = self.cfg.team
         return {
             "max_members": t.max_members,
+            "max_parallel_members": t.max_parallel_members,
             "member_timeout_s": t.member_timeout_s,
             "max_rounds": t.max_rounds,
             "redo_limit": t.redo_limit,
@@ -2476,6 +2636,10 @@ class CollabBodyMixin:
         updates: dict = {}
         if params.get("max_members") is not None:
             updates["max_members"] = max(1, min(8, int(params["max_members"])))
+        if params.get("max_parallel_members") is not None:
+            updates["max_parallel_members"] = max(
+                1, min(8, int(params["max_parallel_members"]))
+            )
         if params.get("member_timeout_s") is not None:
             updates["member_timeout_s"] = max(10, int(params["member_timeout_s"]))
         if params.get("max_rounds") is not None:
@@ -2527,7 +2691,7 @@ class CollabBodyMixin:
             (t for t in self.team_templates.templates if t.name == name_raw), None
         )
         raw_members = params.get("members")
-        members: list[TeamTemplateMember] = []
+        members: list[_CollabTeamTemplateMember] = []
         for m in (raw_members if isinstance(raw_members, list) else []):
             if not isinstance(m, dict):
                 continue
@@ -2538,11 +2702,16 @@ class CollabBodyMixin:
                     f"成员「{member_name or '未命名'}」的人设过长"
                     f"（最多 {TEAM_TEMPLATE_PERSONA_MAX} 字符）"
                 )
-            members.append(TeamTemplateMember(
+            members.append(_CollabTeamTemplateMember(
                 provider=str(m.get("provider", "") or "").strip(),
                 model=str(m.get("model", "") or "").strip(),
                 name=member_name,
                 persona=persona,
+                needs=str(m.get("needs", "") or "").strip(),
+                tools_allow=[str(x) for x in m.get("tools_allow", [])]
+                if isinstance(m.get("tools_allow"), list) else [],
+                tools_deny=[str(x) for x in m.get("tools_deny", [])]
+                if isinstance(m.get("tools_deny"), list) else [],
             ))
         raw_director = params.get("director")
         # 可选协作字段：缺省沿用旧值（同名覆盖时不丢授权声明）
@@ -2573,19 +2742,39 @@ class CollabBodyMixin:
             budget = _CollabTeamTemplateBudget()
         # 复用协作模板的条目校验（needs 取值、run_command:<前缀> 的安全提炼、
         # 条目长度/逗号等）与注册表感知检查：团队模板不另起一套宽松口径
+        role_probes = [
+            {
+                "key": f"m{i}",
+                "name": m.name or f"成员{i + 1}",
+                "needs": m.needs or needs,
+                "tools_allow": m.tools_allow if m.needs else tools_allow,
+                "tools_deny": m.tools_deny if m.needs else tools_deny,
+            }
+            for i, m in enumerate(members)
+        ] or [{
+            "key": "team", "name": name_raw or "团队",
+            "needs": needs, "tools_allow": tools_allow,
+            "tools_deny": tools_deny,
+        }]
         probe = CollabTemplate(
             name=name_raw or "团队模板",
             kind="team",
-            roles=[{
-                "key": "team", "name": name_raw or "团队",
-                "needs": needs, "tools_allow": tools_allow,
-                "tools_deny": tools_deny,
-            }],
+            roles=role_probes,
             budget=budget.model_dump(),
         )
         validate_collab_template(probe, allow_builtin=False)
-        role = probe.roles[0]
+        for i, m in enumerate(members):
+            if i < len(probe.roles) and m.needs:
+                r = probe.roles[i]
+                m.needs = r.needs
+                m.tools_allow = list(r.tools_allow)
+                m.tools_deny = list(r.tools_deny)
         warnings = self._collab_template_warnings(probe)
+        merged_deny: list[str] = []
+        for r in probe.roles:
+            for entry in r.tools_deny:
+                if entry not in merged_deny:
+                    merged_deny.append(entry)
         template = _CollabTeamTemplate(
             name=str(params.get("name", "") or ""),
             director_mode=str(params.get("director_mode") or "user"),
@@ -2595,9 +2784,9 @@ class CollabBodyMixin:
             ),
             members=members,
             created_at=time.time(),  # 宿主盖戳（模板册自身不感知时钟）
-            needs=role.needs,
-            tools_allow=list(role.tools_allow),
-            tools_deny=list(role.tools_deny),
+            needs=derive_needs(probe.roles),
+            tools_allow=effective_tool_entries(probe.roles),
+            tools_deny=merged_deny,
             budget=_CollabTeamTemplateBudget(**probe.budget.model_dump()),
         )
         self.team_templates.upsert(template)

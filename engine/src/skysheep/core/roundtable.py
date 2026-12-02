@@ -517,6 +517,7 @@ async def _run_round(
     semaphores: dict[str, asyncio.Semaphore] | None = None,
     live_parts: dict[int, list[str]] | None = None,
     budget: RunBudget | None = None,
+    member_histories: list[list[Message]] | None = None,
 ) -> list[MemberResult]:
     """跑一轮成员作答。
 
@@ -531,10 +532,15 @@ async def _run_round(
     semaphores = semaphores or {}
     live_parts = live_parts if live_parts is not None else {}
 
+    def _hist_for(idx: int) -> list[Message]:
+        if member_histories is not None and idx < len(member_histories):
+            return member_histories[idx]
+        return history
+
     if round_no == 0:
         return list(await asyncio.gather(*(
             _run_member(
-                spec, i, history, user_text, timeout_s, emit,
+                spec, i, _hist_for(i), user_text, timeout_s, emit,
                 semaphore=semaphores.get(spec.provider_name),
                 live_parts=live_parts.setdefault(i, []),
                 budget=budget,
@@ -558,7 +564,7 @@ async def _run_round(
             "请参考以上回答修订你的最终答案。"
         )
         r = await _run_member(
-            members[i], i, history, user_text, timeout_s, emit,
+            members[i], i, _hist_for(i), user_text, timeout_s, emit,
             round_no=round_no, system_text=DEBATE_SYSTEM,
             extra_instruction=instruction,
             semaphore=semaphores.get(members[i].provider_name),
@@ -640,9 +646,18 @@ async def run_roundtable(
     }
     # 进行中成员的实时草稿桶：index -> 流式增量（取消时据此回收部分草稿）
     live_parts: dict[int, list[str]] = {}
-    # 成员轻上下文：成员吃裁剪后的历史，主席融合吃全量
-    #（_fusion_draft_budget 也按全量历史估算，口径一致）
-    member_history = recent_turn_history(history, member_history_turns)
+    # 成员轻上下文：按角色 history_turns（-1 = 零历史防锚定，>0 = 最近 N 轮，
+    # 0 = 继承全局 member_history_turns）逐成员裁剪；主席融合始终吃全量
+    default_member_history = recent_turn_history(history, member_history_turns)
+    member_histories = [
+        [] if getattr(s, "history_turns", 0) < 0
+        else (
+            recent_turn_history(history, s.history_turns)
+            if getattr(s, "history_turns", 0) > 0
+            else default_member_history
+        )
+        for s in members
+    ]
 
     try:
         prev: list[MemberResult] = []
@@ -664,8 +679,9 @@ async def run_roundtable(
                             and prev[i].text == prev_before_texts[i]:
                         skip.add(i)  # 上一轮修订后文本没变：已收敛，跳过
             results = await _run_round(
-                members, prev, round_no, member_history, user_text, timeout_s, emit,
+                members, prev, round_no, default_member_history, user_text, timeout_s, emit,
                 skip, semaphores, live_parts, budget=budget,
+                member_histories=member_histories,
             )
             if budget is not None:
                 # 模板 token 预算：成员结果跨轮累计，按本轮新增量回填

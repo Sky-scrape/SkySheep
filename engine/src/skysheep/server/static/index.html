@@ -808,6 +808,15 @@
                     <textarea id="relay-peer-task" class="modal-input" rows="3"></textarea>
                   </div>
                 </div>
+                <label for="relay-shared-constraints">共同约束 / 接口契约（可选，每轮注入双屏）</label>
+                <textarea id="relay-shared-constraints" class="modal-input" rows="2"
+                          placeholder="例如：不可修改公共 API 签名；所有错误必须返回结构化 JSON（可选）"></textarea>
+                <div class="relay-seed-head">
+                  <label for="relay-seed-context">主屏前置背景摘要（可选，仅在副屏首轮注入）</label>
+                  <button id="relay-seed-extract" class="rp-mini" type="button" title="从当前主屏近期对话提取背景摘要">从主对话提取</button>
+                </div>
+                <textarea id="relay-seed-context" class="modal-input" rows="2"
+                          placeholder="副屏是新会话时，可在这里补一段主屏前置背景，避免副屏冷启动跑偏（可选）"></textarea>
                 <!-- 下一轮附言（A4）：给下一次换手附带一句微调，注入那一轮的简报即清空。
                      不落库：重启后为空（面板文案已说明），不为一句话升库版本 -->
                 <label for="relay-next-note">下一轮附言（只生效一次）</label>
@@ -816,13 +825,33 @@
                 <div class="relay-start-actions">
                   <button id="relay-run-start" class="btn-primary">开始接力</button>
                   <button id="relay-run-stop" class="rp-mini" disabled>中断</button>
-                  <label class="relay-auto" title="每轮完成后自动让另一方接着执行，直到你点中断">
+                  <button id="relay-run-summarize" class="rp-mini" type="button" disabled title="根据各轮产出与改动生成一份结构化交付汇总">生成交付汇总</button>
+                  <label class="relay-auto" title="每轮完成后自动让另一方接着执行，直到你点中断或模型输出 [RELAY_DONE]">
                     <input type="checkbox" id="relay-auto-alternate"> 连续交替
                   </label>
-                  <label class="relay-auto" title="换手前，接手一方先复述一遍对交接内容的理解，对方确认后才开跑；没通过就先暂停">
+                  <label class="relay-auto" title="交接模式：互认复述 / 盲审复核（跳过复述防框架绑定） / 直接换手">
+                    交接
+                    <select id="relay-handoff-mode" class="sel-sm">
+                      <option value="align">互认复述</option>
+                      <option value="independent_review">盲审复核</option>
+                      <option value="none">直接换手</option>
+                    </select>
+                  </label>
+                  <label class="relay-auto" title="兼容开关：取消勾选等价于直接换手">
                     <input type="checkbox" id="relay-verify-handoff" checked> 交接前复述核验
                   </label>
+                  <label class="relay-auto" title="本组接力最大轮次（0 = 不限；上限 100）">
+                    上限
+                    <input type="number" id="relay-max-turns" min="0" max="100" class="num-sm" value="0"> 轮
+                  </label>
                   <span id="relay-run-status" class="dim small" role="status">尚未开始</span>
+                </div>
+                <div id="relay-summary-box" class="relay-summary hidden">
+                  <div class="relay-summary-head">
+                    <b>交付汇总</b>
+                    <button id="relay-summary-copy" class="rp-mini" type="button">复制</button>
+                  </div>
+                  <pre id="relay-summary-text" class="relay-summary-text"></pre>
                 </div>
                 <!-- 副屏/主屏在等权限确认时抬到看板上：接力轮的事件写进各屏会话，
                      用户盯着看板只会看到「执行中…」不动，需要一条显式提示 + 入口 -->

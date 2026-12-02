@@ -10866,3 +10866,46 @@ html[data-workbench="compact"] #macro-card {
 .cron-watch-presets {
   display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 6px;
 }
+
+/* ---------- 协作/接力结构化控件与工作区分支检查 ---------- */
+.relay-seed-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+}
+.relay-summary {
+  margin-top: 8px; padding: 8px 10px;
+  background: var(--paper-sunken); border: 1px solid var(--line); border-radius: var(--r-sm);
+}
+.relay-summary-head {
+  display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px;
+}
+.relay-summary-text {
+  margin: 0; white-space: pre-wrap; word-break: break-word;
+  font-family: inherit; font-size: var(--fs-sm); color: var(--text); max-height: 220px; overflow-y: auto;
+}
+.tf-extra {
+  width: 100%; margin-top: 4px; font-size: var(--fs-cap); color: var(--dim);
+}
+.tf-extra summary { cursor: pointer; user-select: none; }
+.tf-extra-body {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 6px; margin-top: 6px;
+}
+.tf-extra-body input, .tf-extra-body select {
+  padding: 4px 6px; font: inherit; font-size: var(--fs-sm);
+  color: var(--text); background: var(--paper-raised);
+  border: 1px solid var(--line2); border-radius: var(--r-sm);
+}
+.tf-blind-wrap { display: flex; align-items: center; gap: 4px; color: var(--text2); }
+.tt-badge {
+  display: inline-block; padding: 1px 5px; border-radius: 3px;
+  font-size: var(--fs-cap); background: var(--blue-weak); color: var(--blue);
+}
+.tc-wt-box {
+  margin-top: 8px; padding: 8px 10px; border-radius: var(--r-sm);
+  background: var(--paper-sunken); border: 1px solid var(--line);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.tc-wt-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.tc-wt-info { font-size: var(--fs-sm); color: var(--text2); }

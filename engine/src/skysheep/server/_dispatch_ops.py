@@ -69,6 +69,10 @@ async def _h_relay_dual_stop(backend: ServerBackend, params: dict, emit, local: 
     return await backend.relay_dual_stop(params)
 
 
+async def _h_relay_dual_summarize(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    return await backend.relay_dual_summarize(params)
+
+
 async def _h_hooks_get(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
     result = backend.hooks_settings()
     if not local:
@@ -325,6 +329,7 @@ METHODS: dict[str, _WsMethod] = {
     "relay.dual_get": _WsMethod(_h_relay_dual_get, local_only=True),
     "relay.dual_run": _WsMethod(_h_relay_dual_run, local_only=True),
     "relay.dual_stop": _WsMethod(_h_relay_dual_stop, local_only=True),
+    "relay.dual_summarize": _WsMethod(_h_relay_dual_summarize, local_only=True),
     "hooks.get": _WsMethod(_h_hooks_get),
     "hooks.save": _WsMethod(_h_hooks_save, local_only=True),
     "hooks.test": _WsMethod(_h_hooks_test, local_only=True, local_error="钩子测试只能在本机界面上操作"),

@@ -52,6 +52,7 @@ TOOL_NAME_MAX = 80
 COMMAND_PREFIX_MAX = 200
 BUDGET_CALLS_MAX = 500
 BUDGET_SECONDS_MAX = 86400
+HISTORY_TURNS_MAX = 200
 PREVIEW_INPUT_FLOOR_TOKENS = 400
 PREVIEW_OUTPUT_TOKENS = 800
 BUILTIN_NAMES = ("圆桌·多模型评审", "团队·交付小组", "对抗·代码审查")
@@ -84,6 +85,8 @@ class CollabRole(BaseModel):
     # 工具条目：普通工具名，或 "run_command:<命令前缀>"（裸 run_command 被拒）
     tools_allow: list[str] = Field(default_factory=list)
     tools_deny: list[str] = Field(default_factory=list)
+    # 圆桌按角色覆盖历史轮数：0 = 沿用全局设置，>0 = 最近 N 轮，-1 = 仅看本轮提问
+    history_turns: int = 0
 
 
 class CollabAggregator(BaseModel):
@@ -350,6 +353,11 @@ def validate_collab_template(
             raise CollabTemplateError(
                 f"角色「{role.name}」的提示词过长（最多 {ROLE_PROMPT_MAX} 字符）"
             )
+        if role.history_turns < -1 or role.history_turns > HISTORY_TURNS_MAX:
+            raise CollabTemplateError(
+                f"角色「{role.name}」的历史轮数必须在 -1 到 {HISTORY_TURNS_MAX} 之间"
+                f"（收到：{role.history_turns}）"
+            )
 
         role.needs = (role.needs or "").strip()
         if role.needs not in COLLAB_NEEDS:
@@ -435,15 +443,9 @@ def derive_needs(roles: list[CollabRole | dict]) -> str:
     return best
 
 
-def collect_command_prefixes(roles: list[CollabRole | dict]) -> list[str]:
-    """收集全部 ``run_command:<前缀>`` 条目里的前缀（去重、保序）。
-
-    必须先过 ``effective_tool_entries``：tools_deny 优先，被角色显式拒绝的
-    前缀不得进入 GrantedGate 的放行面（审查 finding 2——否则预览里看不到、
-    运行时却免确认）。
-    """
+def _collect_prefixes_from_entries(entries: list[str]) -> list[str]:
     prefixes: list[str] = []
-    for entry in effective_tool_entries(roles):
+    for entry in entries:
         if entry.startswith("run_command:"):
             prefix = entry.split(":", 1)[1]
             if prefix and prefix not in prefixes:
@@ -451,11 +453,31 @@ def collect_command_prefixes(roles: list[CollabRole | dict]) -> list[str]:
     return prefixes
 
 
+def collect_command_prefixes(roles: list[CollabRole | dict]) -> list[str]:
+    """收集全部 ``run_command:<前缀>`` 条目里的前缀（去重、保序）。
+
+    必须先过 ``effective_tool_entries``：tools_deny 优先，被角色显式拒绝的
+    前缀不得进入 GrantedGate 的放行面（审查 finding 2——否则预览里看不到、
+    运行时却免确认）。
+    """
+    return _collect_prefixes_from_entries(effective_tool_entries(roles))
+
+
+def collect_role_command_prefixes(role: CollabRole | dict) -> list[str]:
+    """收集单个角色的有效 ``run_command:<前缀>`` 列表（同样先按该角色 tools_deny 剔除）。"""
+    return _collect_prefixes_from_entries(effective_role_tool_entries(role))
+
+
+def effective_role_tool_entries(role: CollabRole | dict) -> list[str]:
+    """按单个角色的 tools_allow / tools_deny 计算该角色的可见工具清单（deny 优先）。"""
+    return effective_tool_entries([role])
+
+
 def effective_tool_entries(roles: list[CollabRole | dict]) -> list[str]:
     """合并各角色 tools_allow，再按 tools_deny 剔除（deny 优先）。
 
-    本期团队是**团队级工具并集**、不做逐成员隔离：这个函数的用途是给运行时
-    注册表裁剪与预览提供同一份可见工具清单，不是安全边界。deny 语义：
+    可用于团队级预览并集，也可通过 ``effective_role_tool_entries([role])``
+    计算单成员隔离清单。deny 语义：
     - 裸工具名（``delete_file`` / ``run_command``）整工具剔除；
     - ``run_command:<前缀>`` 只剔除同一条前缀条目。
     """

@@ -142,6 +142,9 @@ class TeamConfig(BaseModel):
     # 隔离执行（A1，默认关）：执行型队员跑在各自的 git worktree 分支上，写入不碰主工作区；
     # 每轮完成自动提交到该分支并在频道里提示合并（引擎不自动 merge）。非 git 项目自动退化为共享工作区
     isolated_tasks: bool = False
+    # 受控并行唤醒上限：1 = 严格按名册顺序串行（兼容默认）；>1 时当多个成员互不依赖且工作区可隔离
+    # （如已开 isolated_tasks、全为只读/顾问型任务、或声明了互不重叠的 scope_paths）时并发执行
+    max_parallel_members: int = Field(default=1, ge=1, le=8)
 
 
 class AdversarialConfig(BaseModel):

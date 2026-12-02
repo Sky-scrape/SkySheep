@@ -144,12 +144,18 @@ function relayDualFillInputs(force) {
     if (!el || document.activeElement === el) return; // 正在输入时不抢
     el.value = value || "";
   };
-  // 任务三格只在「换了 pair」或显式 force 时回填：切页签重画、状态帧重画
+  // 任务格只在「换了 pair」或显式 force 时回填：切页签重画、状态帧重画
   // 不能把用户刚填的草稿写成库里的旧值；没有 pair 时更不写空串
   if (pair && (force || relayDualFilledPairId !== relayDualPairId)) {
     apply("relay-goal", pair.goal);
     apply("relay-main-task", pair.main_task);
     apply("relay-peer-task", pair.peer_task);
+    apply("relay-shared-constraints", pair.shared_constraints);
+    apply("relay-seed-context", pair.seed_context);
+    const maxEl = relayEl("relay-max-turns");
+    if (maxEl && document.activeElement !== maxEl) {
+      maxEl.value = String(Number(pair.max_turns || 0) || 0);
+    }
   }
   relayDualFilledPairId = pair ? relayDualPairId : null;
   // 附言是另一条生命周期：后端消费后会广播空串，有 pair 时才随帧回填
@@ -158,10 +164,24 @@ function relayDualFillInputs(force) {
   if (auto && document.activeElement !== auto) {
     auto.checked = !!(pair && pair.auto_alternate);
   }
+  const mode = pair
+    ? String(pair.handoff_mode || (pair.verify_handoff !== false ? "align" : "none"))
+    : "align";
+  const modeSel = relayEl("relay-handoff-mode");
+  if (modeSel && document.activeElement !== modeSel) {
+    modeSel.value = ["align", "independent_review", "none"].includes(mode) ? mode : "align";
+  }
   const verify = relayEl("relay-verify-handoff");
   if (verify && document.activeElement !== verify) {
-    // 未传 verify_handoff 的旧后端没有这个键：保持勾选默认（开）
-    verify.checked = pair ? pair.verify_handoff !== false : true;
+    // 兼容开关：只有 align 模式勾选为 true
+    verify.checked = pair ? (mode === "align" && pair.verify_handoff !== false) : true;
+  }
+  const sumBox = relayEl("relay-summary-box");
+  const sumText = relayEl("relay-summary-text");
+  const summary = pair && pair.final_summary ? String(pair.final_summary) : "";
+  if (sumBox && sumText) {
+    sumText.textContent = summary;
+    sumBox.classList.toggle("hidden", !summary);
   }
 }
 
@@ -332,8 +352,10 @@ function relayDualRender() {
 
   const start = relayEl("relay-run-start");
   const stop = relayEl("relay-run-stop");
+  const sumBtn = relayEl("relay-run-summarize");
   const state = pair ? pair.state : "idle";
   const running = state === "running";
+  const turns = (relayDual && relayDual.turns) || [];
   if (start) {
     start.textContent = running
       ? "执行中…"
@@ -345,6 +367,9 @@ function relayDualRender() {
     // 空闲态没有进行中的轮次可停，按钮置灰本就点不动；补一句悬停提示，
     // 免得用户点了没反应分不清「没点上」还是「已中断」
     stop.title = running ? "" : "当前没有进行中的轮次，无需中断";
+  }
+  if (sumBtn) {
+    sumBtn.disabled = relayDualBusy || !pair || !turns.some((t) => (t.output || "").trim());
   }
 
   if (!pair) {
@@ -374,44 +399,56 @@ function relayDualRender() {
 
 // ---------- 执行 / 中断 ----------
 
+function relayReadControlFields() {
+  const txt = (id) => String((relayEl(id) && relayEl(id).value) || "").trim();
+  const autoEl = relayEl("relay-auto-alternate");
+  const modeSel = relayEl("relay-handoff-mode");
+  const verifyEl = relayEl("relay-verify-handoff");
+  const maxEl = relayEl("relay-max-turns");
+  const mode = modeSel
+    ? String(modeSel.value || "align")
+    : (!verifyEl || verifyEl.checked ? "align" : "none");
+  const rawMax = maxEl ? Number(String(maxEl.value || "0").trim()) : 0;
+  return {
+    goal: txt("relay-goal"),
+    main_task: txt("relay-main-task"),
+    peer_task: txt("relay-peer-task"),
+    shared_constraints: txt("relay-shared-constraints"),
+    seed_context: txt("relay-seed-context"),
+    auto_alternate: !!(autoEl && autoEl.checked),
+    handoff_mode: mode,
+    verify_handoff: mode === "align",
+    max_turns: Number.isFinite(rawMax) && rawMax > 0 ? Math.min(100, Math.floor(rawMax)) : 0,
+    next_note: txt("relay-next-note"),
+  };
+}
+
 async function relayDualRun() {
   const sid = typeof currentSessionId !== "undefined" ? currentSessionId : null;
   if (!sid) {
     relayStatus("先在主界面打开一个会话，再开始接力");
     return;
   }
-  const goalEl = relayEl("relay-goal");
-  const mainTaskEl = relayEl("relay-main-task");
-  const peerTaskEl = relayEl("relay-peer-task");
-  const autoEl = relayEl("relay-auto-alternate");
-  const goal = (goalEl && goalEl.value || "").trim();
-  if (!goal) {
-    if (goalEl) goalEl.focus();
+  const fields = relayReadControlFields();
+  if (!fields.goal) {
+    if (relayEl("relay-goal")) relayEl("relay-goal").focus();
     relayStatus("先填写总任务");
     return;
   }
-  const mainTask = (mainTaskEl && mainTaskEl.value || "").trim();
-  if (!mainTask) {
-    if (mainTaskEl) mainTaskEl.focus();
+  if (!fields.main_task) {
+    if (relayEl("relay-main-task")) relayEl("relay-main-task").focus();
     relayStatus("先填写主屏每一轮做什么");
     return;
   }
-  const peerTask = (peerTaskEl && peerTaskEl.value || "").trim();
-  if (!peerTask) {
-    if (peerTaskEl) peerTaskEl.focus();
+  if (!fields.peer_task) {
+    if (relayEl("relay-peer-task")) relayEl("relay-peer-task").focus();
     relayStatus("先填写副屏每一轮做什么");
     return;
   }
   const pair = relayPair();
-  const verifyEl = relayEl("relay-verify-handoff");
   const params = {
     session_id: String(sid),
-    goal,
-    main_task: mainTask,
-    peer_task: peerTask,
-    auto_alternate: !!(autoEl && autoEl.checked),
-    verify_handoff: !verifyEl || !!verifyEl.checked,
-    next_note: (relayEl("relay-next-note") && relayEl("relay-next-note").value || "").trim(),
+    ...fields,
     request_id: relayRequestId(),
     expected_revision: pair ? pair.revision : 0,
   };
@@ -477,20 +514,10 @@ function relayDualScheduleSave() {
   clearTimeout(relayDualSaveTimer);
   relayDualSaveTimer = setTimeout(async () => {
     if (!relayDualPairId) return;
-    const goalEl = relayEl("relay-goal");
-    const mainTaskEl = relayEl("relay-main-task");
-    const peerTaskEl = relayEl("relay-peer-task");
-    const autoEl = relayEl("relay-auto-alternate");
-    const verifyEl = relayEl("relay-verify-handoff");
     try {
       const data = await request("relay.dual_save", {
         pair_id: relayDualPairId,
-        goal: (goalEl && goalEl.value || "").trim(),
-        main_task: (mainTaskEl && mainTaskEl.value || "").trim(),
-        peer_task: (peerTaskEl && peerTaskEl.value || "").trim(),
-        auto_alternate: !!(autoEl && autoEl.checked),
-        verify_handoff: !verifyEl || !!verifyEl.checked,
-        next_note: (relayEl("relay-next-note") && relayEl("relay-next-note").value || "").trim(),
+        ...relayReadControlFields(),
       });
       if (data && data.pair && relayDualPairId === data.pair.id) {
         relayDual = { ...(relayDual || {}), ...data, pair: data.pair, turns: data.turns || [] };
@@ -499,6 +526,59 @@ function relayDualScheduleSave() {
       // 静默：下一次「执行」会带着当前输入值一起提交
     }
   }, 500);
+}
+
+async function relayDualExtractSeed() {
+  const seedEl = relayEl("relay-seed-context");
+  if (!seedEl) return;
+  if (relayDualPairId) {
+    try {
+      const data = await request("relay.dual_save", {
+        pair_id: relayDualPairId,
+        auto_seed_context: true,
+      });
+      if (data && data.pair) {
+        relayDual = { ...(relayDual || {}), ...data, pair: data.pair, turns: data.turns || [] };
+        seedEl.value = data.pair.seed_context || "";
+        relayStatus(seedEl.value ? "已从主对话提取前置背景摘要" : "当前主对话暂无可提取的文字摘要");
+      }
+      return;
+    } catch (e) {
+      relayStatus("提取失败：" + e.message);
+      return;
+    }
+  }
+  const nodes = [...document.querySelectorAll("#messages .msg")].slice(-8);
+  const lines = [];
+  for (const node of nodes) {
+    const cls = node.classList.contains("user") ? "用户" : (node.classList.contains("assistant") ? "主屏助手" : "");
+    if (!cls) continue;
+    const text = String((node.querySelector(".msg-body") || node).textContent || "").replace(/\s+/g, " ").trim();
+    if (text) lines.push(`- ${cls}：${text.slice(0, 220)}${text.length > 220 ? "…" : ""}`);
+  }
+  seedEl.value = lines.join("\n").slice(0, 1800);
+  relayStatus(seedEl.value ? "已填充近期主对话摘要（首轮注入副屏）" : "主对话暂无可提取的文字记录");
+}
+
+async function relayDualSummarize() {
+  const pair = relayPair();
+  if (!pair) return;
+  relayDualBusy = true;
+  relayDualRender();
+  relayStatus("正在生成结构化交付汇总…");
+  try {
+    const data = await request("relay.dual_summarize", { pair_id: pair.id });
+    if (data && data.pair) {
+      relayDual = { ...(relayDual || {}), ...data, pair: data.pair, turns: data.turns || [] };
+    }
+    relayDualFillInputs(true);
+    relayStatus("交付汇总已生成并保存");
+  } catch (e) {
+    relayStatus("生成汇总失败：" + e.message);
+  } finally {
+    relayDualBusy = false;
+    relayDualRender();
+  }
 }
 
 // ---------- 事件 / 生命周期 ----------
@@ -628,6 +708,19 @@ document.addEventListener("DOMContentLoaded", () => {
   if (start) start.addEventListener("click", relayDualRun);
   const stop = relayEl("relay-run-stop");
   if (stop) stop.addEventListener("click", relayDualStop);
+  const sumBtn = relayEl("relay-run-summarize");
+  if (sumBtn) sumBtn.addEventListener("click", relayDualSummarize);
+  const extractBtn = relayEl("relay-seed-extract");
+  if (extractBtn) extractBtn.addEventListener("click", relayDualExtractSeed);
+  const copySum = relayEl("relay-summary-copy");
+  if (copySum) {
+    copySum.addEventListener("click", () => {
+      const txt = (relayEl("relay-summary-text") && relayEl("relay-summary-text").textContent) || "";
+      if (txt && navigator.clipboard) {
+        navigator.clipboard.writeText(txt).then(() => relayStatus("已复制交付汇总")).catch(() => {});
+      }
+    });
+  }
   const peer = relayEl("relay-open-peer");
   if (peer) {
     peer.addEventListener("click", () => {
@@ -637,14 +730,31 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   const permGo = relayEl("relay-perm-go");
   if (permGo) permGo.addEventListener("click", () => { relayDualGoConfirm(); });
-  ["relay-goal", "relay-main-task", "relay-peer-task", "relay-next-note"].forEach((id) => {
+  [
+    "relay-goal", "relay-main-task", "relay-peer-task",
+    "relay-shared-constraints", "relay-seed-context", "relay-next-note",
+  ].forEach((id) => {
     const el = relayEl(id);
     if (el) el.addEventListener("input", relayDualScheduleSave);
   });
+  const maxEl = relayEl("relay-max-turns");
+  if (maxEl) maxEl.addEventListener("change", relayDualScheduleSave);
   const auto = relayEl("relay-auto-alternate");
   if (auto) auto.addEventListener("change", relayDualScheduleSave);
+  const modeSel = relayEl("relay-handoff-mode");
   const verifyBox = relayEl("relay-verify-handoff");
-  if (verifyBox) verifyBox.addEventListener("change", relayDualScheduleSave);
+  if (modeSel) {
+    modeSel.addEventListener("change", () => {
+      if (verifyBox) verifyBox.checked = modeSel.value === "align";
+      relayDualScheduleSave();
+    });
+  }
+  if (verifyBox) {
+    verifyBox.addEventListener("change", () => {
+      if (modeSel) modeSel.value = verifyBox.checked ? "align" : "none";
+      relayDualScheduleSave();
+    });
+  }
 });
 
 /** 交接门进度（后端 relay_pair_verify 帧）：看板状态行提示复述/核验进行到第几次。 */

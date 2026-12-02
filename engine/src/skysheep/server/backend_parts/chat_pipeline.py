@@ -199,7 +199,8 @@ class ChatPipelineMixin:
                    team_template: str = "",
                    template: str | dict | None = None,
                    grant: dict | None = None,
-                   local: bool = True) -> dict:
+                   local: bool = True,
+                   share_session_context: bool = False) -> dict:
         """跑一轮对话；过程事件通过 emit 推送；结束后持久化新消息。
 
         local=True（本机，默认）跨项目会话放行——分屏列是完整会话，runtime
@@ -418,6 +419,7 @@ class ChatPipelineMixin:
                 team_template=team_template,
                 template=tpl, grant=grant_info,
                 local=local,
+                share_session_context=share_session_context,
             )
             if rt_now is not None:
                 rt_now.queue.append(item)
@@ -461,6 +463,7 @@ class ChatPipelineMixin:
                 team_template=team_template,
                 template=tpl, grant=grant_info,
                 local=local,
+                share_session_context=share_session_context,
             )
         except asyncio.CancelledError:
             # 用户在 turn 真正开始前点了停止：无产出，返回诚实的 stopped 结果，
@@ -608,6 +611,7 @@ class ChatPipelineMixin:
         template: dict | None = None,
         grant: dict | None = None,
         local: bool = True,
+        share_session_context: bool = False,
     ) -> dict:
         """真正执行一轮对话（含持久化、规划模式切换、检查点保存）。
 
@@ -954,6 +958,7 @@ class ChatPipelineMixin:
                     template_name=team_template,
                     template=template, grant=grant,
                     local=local,
+                    share_session_context=share_session_context,
                 )
             elif roundtable:
                 rt_meta = await self._roundtable_body(
@@ -1328,6 +1333,7 @@ class ChatPipelineMixin:
                 team_template=item.team_template,
                 template=item.template, grant=item.grant,
                 local=item.local,
+                share_session_context=getattr(item, "share_session_context", False),
             ))
         except Exception as e:  # noqa: BLE001 - 错误要送回等待中的请求
             item.fail(e)

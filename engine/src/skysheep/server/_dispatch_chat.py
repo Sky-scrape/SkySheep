@@ -91,6 +91,7 @@ async def _h_chat_send_with_collab(
         template=template,
         grant=grant,
         local=local,
+        share_session_context=bool(params.get("share_session_context", False)),
     )
 
 

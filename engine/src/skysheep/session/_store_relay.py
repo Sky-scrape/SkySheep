@@ -436,6 +436,12 @@ class RelayStoreMixin:
 
     @staticmethod
     def _relay_pair_row(row) -> dict:
+        cols = row.keys()
+        handoff_mode = (
+            row["handoff_mode"]
+            if "handoff_mode" in cols and row["handoff_mode"]
+            else ("align" if bool(row["verify_handoff"]) else "none")
+        )
         return {
             "id": row["id"],
             "project_id": row["project_id"],
@@ -449,6 +455,11 @@ class RelayStoreMixin:
             "turn_no": int(row["turn_no"]),
             "auto_alternate": bool(row["auto_alternate"]),
             "verify_handoff": bool(row["verify_handoff"]),
+            "handoff_mode": handoff_mode,
+            "max_turns": int(row["max_turns"]) if "max_turns" in cols else 0,
+            "shared_constraints": row["shared_constraints"] if "shared_constraints" in cols else "",
+            "seed_context": row["seed_context"] if "seed_context" in cols else "",
+            "final_summary": row["final_summary"] if "final_summary" in cols else "",
             "revision": int(row["revision"]),
             "error": _relay_json_load(row["error_json"], {}),
             "created_at": row["created_at"],
@@ -542,12 +553,19 @@ class RelayStoreMixin:
 
     async def relay_pair_create(self, pair: dict) -> dict:
         now = time.time()
+        verify_handoff = 0 if pair.get("verify_handoff") is False else 1
+        handoff_mode = str(pair.get("handoff_mode") or "").strip()
+        if handoff_mode not in ("align", "independent_review", "none"):
+            handoff_mode = "align" if verify_handoff else "none"
+        else:
+            verify_handoff = 1 if handoff_mode == "align" else 0
         async with self._relay_txn() as conn:
             await conn.execute(
                 "INSERT INTO relay_pairs (id, project_id, main_session_id, peer_session_id,"
                 " goal, main_task, peer_task, state, current_side, turn_no, auto_alternate,"
-                " verify_handoff, revision, error_json, created_at, updated_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " verify_handoff, handoff_mode, max_turns, shared_constraints, seed_context,"
+                " final_summary, revision, error_json, created_at, updated_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     pair["id"],
                     pair.get("project_id"),
@@ -560,7 +578,12 @@ class RelayStoreMixin:
                     pair.get("current_side", "main"),
                     int(pair.get("turn_no", 0)),
                     1 if pair.get("auto_alternate") else 0,
-                    0 if pair.get("verify_handoff") is False else 1,
+                    verify_handoff,
+                    handoff_mode,
+                    max(0, int(pair.get("max_turns") or 0)),
+                    str(pair.get("shared_constraints") or ""),
+                    str(pair.get("seed_context") or ""),
+                    str(pair.get("final_summary") or ""),
                     int(pair.get("revision", 0)),
                     json.dumps(pair.get("error") or {}, ensure_ascii=False),
                     now,
@@ -595,9 +618,23 @@ class RelayStoreMixin:
             "turn_no",
             "auto_alternate",
             "verify_handoff",
+            "handoff_mode",
+            "max_turns",
+            "shared_constraints",
+            "seed_context",
+            "final_summary",
             "error",
             "peer_session_id",
         }
+        normalized = dict(fields)
+        if "handoff_mode" in normalized:
+            hm = str(normalized["handoff_mode"] or "").strip()
+            if hm not in ("align", "independent_review", "none"):
+                hm = "align"
+            normalized["handoff_mode"] = hm
+            normalized["verify_handoff"] = (hm == "align")
+        elif "verify_handoff" in normalized:
+            normalized["handoff_mode"] = "align" if normalized["verify_handoff"] else "none"
         now = time.time()
         async with self._relay_txn() as conn:
             cur = await conn.execute("SELECT * FROM relay_pairs WHERE id = ?", (pair_id,))
@@ -608,7 +645,7 @@ class RelayStoreMixin:
             params: list = [now]
             if bump:
                 sets.insert(0, "revision = revision + 1")
-            for key, value in fields.items():
+            for key, value in normalized.items():
                 if key not in allowed:
                     continue
                 if key == "error":
@@ -617,9 +654,9 @@ class RelayStoreMixin:
                 elif key in ("auto_alternate", "verify_handoff"):
                     sets.append(f"{key} = ?")
                     params.append(1 if value else 0)
-                elif key == "turn_no":
-                    sets.append("turn_no = ?")
-                    params.append(int(value))
+                elif key in ("turn_no", "max_turns"):
+                    sets.append(f"{key} = ?")
+                    params.append(max(0, int(value or 0)))
                 else:
                     sets.append(f"{key} = ?")
                     params.append(value)

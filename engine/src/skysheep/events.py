@@ -305,6 +305,15 @@ class TeamTaskUpdated(Event):
     source: dict = Field(default_factory=dict)
     # 是否允许编排器自动派发（对抗发现转来的顾问工单为 False：等用户显式派工）
     auto_dispatch: bool = True
+    # 结构化任务控制：依赖模式（all/any）、盲审隔离、文件边界、步骤清单、抄送成员与交付产物摘要
+    deps: list[str] = Field(default_factory=list)
+    dep_mode: str = "all"
+    blind_context: bool = False
+    scope_paths: list[str] = Field(default_factory=list)
+    checklist: list[str] = Field(default_factory=list)
+    cc_members: list[str] = Field(default_factory=list)
+    result_summary: str = ""
+    report_path: str = ""
 
 
 class TeamFinished(Event):

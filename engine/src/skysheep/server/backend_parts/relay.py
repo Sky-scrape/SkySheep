@@ -20,6 +20,7 @@ import logging
 import os
 import time
 import uuid
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -38,6 +39,8 @@ from ...core.relay import (
     report_hash,
     run_node_text,
 )
+from ...core.worktree import _git as _wt_git
+from ...core.worktree import is_git_repo
 from ...messages import Message
 from ...models.base import ProviderError
 from ...security.gate import Decision, PermissionGate, normalize_decision
@@ -85,6 +88,11 @@ _RELAY_VERIFY_ATTEMPTS = 3        # 复述总次数（含首次）；驳回/格�
 _RELAY_VERIFY_TIMEOUT = 90        # 单次复述或核验的模型调用超时（秒）
 _RELAY_RESTATEMENT_MAX_CHARS = 4000
 _RELAY_RESTATEMENT_SECTIONS = ("【目标】", "【已完成】", "【待办】", "【计划】", "【不确定】")
+_RELAY_HANDOFF_MODES = frozenset({"align", "independent_review", "none"})
+_RELAY_MAX_TURNS_LIMIT = 100
+_RELAY_STICKY_LIMIT = 3
+_RELAY_DONE_MARKER = "[RELAY_DONE]"
+_RELAY_CONTINUE_MARKER = "[RELAY_CONTINUE]"
 
 
 def _assistant_text_of(msg: dict) -> str:
@@ -410,30 +418,106 @@ class RelaySettingsMixin:
         payload["locked"] = self._relay_state()["locked"]
         return payload
 
+    def _relay_extract_pair_fields(self, params: dict) -> dict:
+        """从 relay.dual_save / relay.dual_run 统一提取并校验可更新字段。"""
+        fields: dict = {}
+        for key, limit in (
+            ("goal", 8000),
+            ("main_task", 4000),
+            ("peer_task", 4000),
+            ("shared_constraints", 4000),
+            ("seed_context", 4000),
+        ):
+            if key in params:
+                fields[key] = self._relay_str(params, key, required=False, maxlen=limit)
+        if "auto_alternate" in params:
+            fields["auto_alternate"] = bool(params.get("auto_alternate"))
+        if "max_turns" in params:
+            raw_turns = params.get("max_turns")
+            try:
+                val = int(0 if raw_turns is None else raw_turns)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("relay_invalid：max_turns 必须是整数") from exc
+            fields["max_turns"] = max(0, min(val, _RELAY_MAX_TURNS_LIMIT))
+        if "handoff_mode" in params:
+            mode = str(params.get("handoff_mode") or "").strip()
+            if mode not in _RELAY_HANDOFF_MODES:
+                raise ValueError(
+                    "relay_invalid：handoff_mode 只能是 align / independent_review / none"
+                )
+            fields["handoff_mode"] = mode
+            fields["verify_handoff"] = (mode == "align")
+        elif "verify_handoff" in params:
+            vh = bool(params.get("verify_handoff"))
+            fields["verify_handoff"] = vh
+            fields["handoff_mode"] = "align" if vh else "none"
+        return fields
+
+    async def _relay_extract_seed_context(self, session_id: str) -> str:
+        """为主屏生成前置对话摘要，供副屏首轮快速对齐背景（纯文本摘录，不含图片）。"""
+        if self.store is None:
+            return ""
+        try:
+            msgs = await self.store.load_messages(session_id)
+        except Exception:  # noqa: BLE001
+            msgs = []
+        lines: list[str] = []
+        for m in (msgs or [])[-8:]:
+            role = getattr(m, "role", "") or (m.get("role") if isinstance(m, dict) else "")
+            txt = getattr(m, "text", "") if hasattr(m, "text") else (
+                m.get("content", "") if isinstance(m, dict) else ""
+            )
+            if not isinstance(txt, str):
+                txt = str(txt or "")
+            txt = " ".join(txt.split()).strip()
+            if not txt or role not in ("user", "assistant"):
+                continue
+            prefix = "用户" if role == "user" else "主屏助手"
+            lines.append(f"- {prefix}：{txt[:220]}{'…' if len(txt) > 220 else ''}")
+        return "\n".join(lines)[:1800]
+
+    def _relay_workspace_changes_hint(self, main_session_id: str) -> str:
+        """只读读取当前工作区的 git status/diff 摘要（非 git 仓库返回空串）。"""
+        rt = getattr(self, "runtimes", {}).get(main_session_id)
+        wdir = getattr(getattr(rt, "agent", None), "working_dir", None)
+        if wdir is None and hasattr(self, "agent"):
+            wdir = getattr(self.agent, "working_dir", None)
+        if wdir is None:
+            return ""
+        root = Path(wdir)
+        if not is_git_repo(root):
+            return ""
+        try:
+            st = _wt_git(["status", "--short"], cwd=root)
+            if st.returncode != 0 or not (st.stdout or "").strip():
+                return ""
+            diff = _wt_git(["diff", "--stat", "HEAD"], cwd=root)
+            chunks = ["git status --short:\n" + "\n".join((st.stdout or "").splitlines()[:25])]
+            if diff.returncode == 0 and (diff.stdout or "").strip():
+                chunks.append("git diff --stat:\n" + "\n".join((diff.stdout or "").splitlines()[:20]))
+            return "\n".join(chunks)[:1200]
+        except Exception:  # noqa: BLE001
+            return ""
+
     async def relay_dual_save(self, params: dict) -> dict:
-        """保存总任务 / 两屏任务 / 自动交替 / 交接核验（只改内容，不推进 revision）
-        ——运行中也能改，下一轮生效。
+        """保存总任务 / 两屏任务 / 交替规则 / 交接模式与约束（只改内容，不推进 revision）。
 
         另收 next_note（A4 下一轮附言）：不落库、只存运行期，随下一次换手注入
         一轮即清空（见 `_relay_dual_state()["next_notes"]`）。
         """
         self._relay_reject_unknown(
             params, ("pair_id", "goal", "main_task", "peer_task", "auto_alternate",
-                     "verify_handoff", "next_note")
+                     "verify_handoff", "handoff_mode", "max_turns",
+                     "shared_constraints", "seed_context", "auto_seed_context",
+                     "next_note")
         )
         pair_id = self._relay_str(params, "pair_id", maxlen=64)
-        await self._relay_dual_owned(pair_id)
-        fields: dict = {}
-        if "goal" in params:
-            fields["goal"] = self._relay_str(params, "goal", required=False, maxlen=8000)
-        if "main_task" in params:
-            fields["main_task"] = self._relay_str(params, "main_task", required=False, maxlen=4000)
-        if "peer_task" in params:
-            fields["peer_task"] = self._relay_str(params, "peer_task", required=False, maxlen=4000)
-        if "auto_alternate" in params:
-            fields["auto_alternate"] = bool(params.get("auto_alternate"))
-        if "verify_handoff" in params:
-            fields["verify_handoff"] = bool(params.get("verify_handoff"))
+        pair = await self._relay_dual_owned(pair_id)
+        fields = self._relay_extract_pair_fields(params)
+        if params.get("auto_seed_context") and "seed_context" not in fields:
+            fields["seed_context"] = await self._relay_extract_seed_context(
+                pair["main_session_id"]
+            )
         note = None
         if "next_note" in params:
             note = self._apply_next_note(pair_id, params.get("next_note"))
@@ -464,8 +548,9 @@ class RelaySettingsMixin:
         self._relay_reject_unknown(
             params,
             ("session_id", "pair_id", "goal", "main_task", "peer_task",
-             "auto_alternate", "verify_handoff", "request_id", "expected_revision",
-             "next_note"),
+             "auto_alternate", "verify_handoff", "handoff_mode", "max_turns",
+             "shared_constraints", "seed_context", "auto_seed_context",
+             "request_id", "expected_revision", "next_note"),
         )
         self._require_relay_lock()
         request_id = self._relay_request_id(params)
@@ -488,6 +573,9 @@ class RelaySettingsMixin:
         # 首次启动（两窗口同点执行）都可能在「查无 pair」处放行，各自建出一条
         # pair——之后双 worker 交替空转、token 翻倍。首次创建本就该全局串行，
         # 实例级单把锁护住整段即可，不覆盖下面的模型调用。
+        extracted = self._relay_extract_pair_fields(params)
+        if params.get("auto_seed_context") and "seed_context" not in extracted:
+            extracted["seed_context"] = await self._relay_extract_seed_context(session_id)
         async with self._relay_dual_create_lock():
             pair: dict | None = None
             if params.get("pair_id"):
@@ -509,11 +597,15 @@ class RelaySettingsMixin:
                     "project_id": project_id,
                     "main_session_id": session_id,
                     "peer_session_id": peer.id,
-                    "goal": self._relay_str(params, "goal", required=False, maxlen=8000),
-                    "main_task": self._relay_str(params, "main_task", required=False, maxlen=4000),
-                    "peer_task": self._relay_str(params, "peer_task", required=False, maxlen=4000),
-                    "auto_alternate": bool(params.get("auto_alternate")),
-                    "verify_handoff": bool(params.get("verify_handoff", True)),
+                    "goal": extracted.get("goal", ""),
+                    "main_task": extracted.get("main_task", ""),
+                    "peer_task": extracted.get("peer_task", ""),
+                    "auto_alternate": extracted.get("auto_alternate", False),
+                    "verify_handoff": extracted.get("verify_handoff", True),
+                    "handoff_mode": extracted.get("handoff_mode", "align"),
+                    "max_turns": extracted.get("max_turns", 0),
+                    "shared_constraints": extracted.get("shared_constraints", ""),
+                    "seed_context": extracted.get("seed_context", ""),
                     "state": "idle",
                     "current_side": "main",
                 })
@@ -531,11 +623,12 @@ class RelaySettingsMixin:
 
         async with self._relay_dual_lock(pair["id"]):
             return await self._relay_dual_run_locked(
-                params, pair, request_id, expected_revision
+                params, pair, request_id, expected_revision, extracted
             )
 
     async def _relay_dual_run_locked(
         self, params: dict, pair: dict, request_id: str, expected_revision: int,
+        extracted: dict | None = None,
     ) -> dict:
         pair_id = pair["id"]
         # 锁内复读最新快照：避免锁外读取在等锁期间被并发 run/stop 推旧导致误校验
@@ -554,14 +647,7 @@ class RelaySettingsMixin:
         if expected_revision is not None and int(pair["revision"]) != expected_revision:
             raise ValueError("relay_conflict：接力状态已更新，请刷新后再执行")
 
-        fields: dict = {}
-        for key, limit in (("goal", 8000), ("main_task", 4000), ("peer_task", 4000)):
-            if key in params:
-                fields[key] = self._relay_str(params, key, required=False, maxlen=limit)
-        if "auto_alternate" in params:
-            fields["auto_alternate"] = bool(params.get("auto_alternate"))
-        if "verify_handoff" in params:
-            fields["verify_handoff"] = bool(params.get("verify_handoff"))
+        fields = dict(extracted) if extracted is not None else self._relay_extract_pair_fields(params)
         goal = str(fields.get("goal", pair["goal"]) or "").strip()
         main_task = str(fields.get("main_task", pair["main_task"]) or "").strip()
         peer_task = str(fields.get("peer_task", pair["peer_task"]) or "").strip()
@@ -589,6 +675,73 @@ class RelaySettingsMixin:
         await self.store.relay_action_put(f"dual:{pair_id}", request_id, "run", snapshot)
         await self._relay_dual_broadcast(snapshot)
         return await self._relay_dual_payload(snapshot)
+
+    async def relay_dual_summarize(self, params: dict) -> dict:
+        """为当前双屏接力生成结构化交付汇总并持久化到 pair.final_summary。"""
+        self._relay_reject_unknown(params, ("pair_id",))
+        pair_id = self._relay_str(params, "pair_id", maxlen=64)
+        pair = await self._relay_dual_owned(pair_id)
+        snapshot = await self.store.relay_pair_snapshot(pair_id)
+        if snapshot is None:
+            raise ValueError("relay_not_found：接力任务不存在")
+        turns = [t for t in (snapshot.get("turns") or []) if (t.get("output") or "").strip()]
+        if not turns:
+            raise ValueError("relay_invalid：还没有可汇总的轮次产出")
+
+        built = self._relay_dual_side_provider(pair["main_session_id"])
+        if built is None:
+            raise RuntimeError("relay_provider_error：主屏模型服务不可用，无法生成交付汇总")
+        provider, owned = built
+        try:
+            turn_blocks = []
+            for t in turns[-12:]:
+                side_lbl = "副屏" if t.get("side") == "peer" else "主屏"
+                excerpt = str(t.get("output") or "").strip()[:1200]
+                turn_blocks.append(
+                    f"### 第 {t.get('turn_no')} 轮（{side_lbl} / {t.get('status')}）\n{excerpt}"
+                )
+            ws_hint = self._relay_workspace_changes_hint(pair["main_session_id"])
+            constraints_txt = str(pair.get("shared_constraints") or "").strip()
+            parts = [
+                f"总任务：{pair.get('goal', '').strip()}",
+                f"共同约束：{constraints_txt}" if constraints_txt else "",
+                "## 各轮接力产出\n\n" + "\n\n".join(turn_blocks),
+                f"## 当前工作区改动概览\n{ws_hint}" if ws_hint else "",
+                "请输出一份简洁、可交付的最终总结，包含：1）最终结论与关键交付物；2）仍待人工确认或未解决事项；3）建议下一步。",
+            ]
+            res = await run_node_text(
+                provider,
+                [
+                    Message.system(_NO_TOOL_SYSTEM),
+                    Message.user("\n\n".join(p for p in parts if p)),
+                ],
+                timeout_s=_RELAY_VERIFY_TIMEOUT,
+                max_output_chars=_RELAY_RESTATEMENT_MAX_CHARS * 2,
+            )
+            summary = str(res.get("text") or "").strip()
+            if not summary:
+                raise RuntimeError("relay_error：汇总未产出内容")
+            u = res.get("usage") or {}
+            in_t, out_t = int(u.get("input_tokens") or 0), int(u.get("output_tokens") or 0)
+            if (in_t or out_t) and self.store is not None:
+                try:
+                    pname, pmodel = self._session_effective_model(pair["main_session_id"])
+                    if pname:
+                        await self.store.add_usage(pair["main_session_id"], pname, pmodel, in_t, out_t)
+                except Exception:  # noqa: BLE001
+                    pass
+        finally:
+            if owned:
+                await _safe_aclose(provider)
+
+        updated = await self.store.relay_pair_update(
+            pair_id, {"final_summary": summary}, bump=False,
+        )
+        final_snap = updated or snapshot
+        await self._relay_dual_broadcast(final_snap)
+        payload = await self._relay_dual_payload(final_snap)
+        payload["summary"] = summary
+        return payload
 
     async def relay_dual_stop(self, params: dict) -> dict:
         """中断：取消正在跑的那一轮（连同其中正在执行的工具），任务停在可继续处。"""
@@ -729,13 +882,15 @@ class RelaySettingsMixin:
         # error：本轮引擎级错误（模型 403/断网等），空产出时据此报真因——
         # 否则上游拒绝会被统一写成「没有产出文本」，用户查不出是 Key/网关的问题。
         turn_stop = {"reason": "", "iterations": 0, "error": ""}
+        sticky_side = ""
+        sticky_count = 0
         try:
             while True:
                 pair = await self.store.relay_pair_get(pair_id)
                 if pair is None or pair["state"] != "running":
                     return
-                # 上限兜底（轮次累计 + 本次运行 token）：显式配了正值才拦，
-                # 越线即暂停等人决策；两项默认都是 0=不限制
+                # 上限兜底（轮次累计 + 本组 max_turns + 本次运行 token）：显式配了正值才拦，
+                # 越线即暂停等人决策；默认 0=不限制
                 workflow = None
                 if getattr(self, "cfg", None) is not None:
                     workflow = getattr(self.cfg.relay, "workflow", None)
@@ -746,6 +901,12 @@ class RelaySettingsMixin:
                     await self._relay_dual_park(
                         pair_id, "relay_max_steps",
                         f"已达接力轮次上限（{workflow.max_steps} 轮），已暂停")
+                    return
+                pair_max_turns = int(pair.get("max_turns") or 0)
+                if pair_max_turns > 0 and int(pair["turn_no"]) >= pair_max_turns:
+                    await self._relay_dual_park(
+                        pair_id, "relay_max_turns",
+                        f"已达本组接力轮次上限（{pair_max_turns} 轮），已暂停")
                     return
                 budget = int(getattr(workflow, "token_budget", 0) or 0)
                 if budget > 0 and run_usage["in"] + run_usage["out"] >= budget:
@@ -766,8 +927,31 @@ class RelaySettingsMixin:
                         await self._relay_dual_broadcast(snapshot)
                     return
                 prev = await self._relay_dual_prev_output(pair_id, side)
-                brief = _dual_brief(pair["goal"], label, task_text,
-                                    "主屏" if side == "peer" else "副屏", prev)
+                # 仅在副屏尚未有自己产出时带入主屏背景摘要（减少冷启动信息失真）
+                peer_own_prev = (
+                    await self.store.relay_pair_last_done_output(pair_id, exclude_side="main")
+                    if side == "peer" else ""
+                )
+                seed_ctx = (
+                    str(pair.get("seed_context") or "").strip()
+                    if side == "peer" and not peer_own_prev.strip()
+                    else ""
+                )
+                handoff_mode = str(pair.get("handoff_mode") or (
+                    "align" if pair.get("verify_handoff", True) else "none"
+                ))
+                ws_hint = (
+                    self._relay_workspace_changes_hint(pair["main_session_id"])
+                    if prev.strip() else ""
+                )
+                brief = _dual_brief(
+                    pair["goal"], label, task_text,
+                    "主屏" if side == "peer" else "副屏", prev,
+                    handoff_mode=handoff_mode,
+                    shared_constraints=str(pair.get("shared_constraints") or ""),
+                    seed_context=seed_ctx,
+                    workspace_hint=ws_hint,
+                )
                 # 下一轮附言（A4）：写进 brief 再进交接门——接收方的复述与核验
                 # 因此也覆盖用户这句微调，不会出现「核验过了但附言被吞掉」。
                 # 真正开轮成功才清空；交接门暂停/报错时附言留着，用户重试仍生效。
@@ -924,21 +1108,53 @@ class RelaySettingsMixin:
                     return
                 fresh = await self.store.relay_pair_get(pair_id)
                 auto = bool(fresh["auto_alternate"]) if fresh is not None else False
-                next_side = "main" if side == "peer" else "peer"
+                opposite_side = "main" if side == "peer" else "peer"
+                done_signal = (not stopped) and (_RELAY_DONE_MARKER in output)
+                continue_signal = (not stopped) and (not done_signal) and auto and (
+                    _RELAY_CONTINUE_MARKER in output
+                )
+                if continue_signal:
+                    if sticky_side != side:
+                        sticky_side = side
+                        sticky_count = 1
+                        next_side = side
+                    elif sticky_count < _RELAY_STICKY_LIMIT:
+                        sticky_count += 1
+                        next_side = side
+                    else:
+                        sticky_side = ""
+                        sticky_count = 0
+                        next_side = opposite_side
+                        await self._relay_dual_emit({
+                            "kind": "notice",
+                            "message": (
+                                f"当前侧已连续自迭代 {_RELAY_STICKY_LIMIT} 轮，强制交棒给对方。"
+                            ),
+                        })
+                else:
+                    sticky_side = ""
+                    sticky_count = 0
+                    next_side = opposite_side
+                effective_auto = auto and (not done_signal)
                 snapshot = await self.store.relay_pair_finish_turn(
                     pair_id, turn_no,
                     status="cancelled" if stopped else "done",
                     output=output,
                     next_side=None if stopped else next_side,
-                    auto=auto,
+                    auto=effective_auto,
                 )
                 if snapshot is not None:
                     await self._relay_dual_broadcast(snapshot)
+                if done_signal and auto:
+                    await self._relay_dual_emit({
+                        "kind": "notice",
+                        "message": f"本轮输出 {_RELAY_DONE_MARKER} 完成信号，已自动结束连续交替。",
+                    })
                 # 本轮已收口：之后的取消（中断/关机）落在交接门或下一轮开轮前，
                 # 没有「正在跑的轮」可标——把句柄清零，abort 走「无轮可标」分支
                 turn_no = 0
                 sid = ""
-                if stopped or not auto:
+                if stopped or not effective_auto:
                     return
                 # 连续交替：pair 仍是 running，current_side 已翻到对方，继续下一轮
         except asyncio.CancelledError:
@@ -1027,10 +1243,18 @@ class RelaySettingsMixin:
             st["manual_handoff"].discard(pair_id)
             return brief, {"state": "", "attempts": 0, "restatement": "",
                            "note": "用户手动确认交接，跳过复述核验"}
+        handoff_mode = str(pair.get("handoff_mode") or (
+            "align" if pair.get("verify_handoff", True) else "none"
+        ))
         if not (prev.strip() and bool(pair.get("auto_alternate"))
-                and bool(pair.get("verify_handoff", True))):
-            # 没有交接材料（首轮），或由人工逐轮批准，或 pair 关闭了核验
-            return brief, {"state": "", "attempts": 0, "restatement": "", "note": ""}
+                and handoff_mode == "align" and bool(pair.get("verify_handoff", True))):
+            # 没有交接材料（首轮）、人工逐轮批准、盲审独立复核（independent_review）或关闭核验（none）
+            note_txt = (
+                "盲审独立复核模式：跳过复述协商以保持独立判断"
+                if prev.strip() and handoff_mode == "independent_review"
+                else ""
+            )
+            return brief, {"state": "", "attempts": 0, "restatement": "", "note": note_txt}
         verify = await self._relay_dual_negotiate(
             pair, side, task_text, prev, neg_usage=neg_usage,
         )
@@ -2176,18 +2400,40 @@ class RelaySettingsMixin:
             return None
 
 
-def _dual_brief(goal: str, label: str, task: str, peer_label: str, prev: str) -> str:
-    """一轮接力的指令：总任务 + 本轮任务 + 对方上一轮的输出。"""
+def _dual_brief(
+    goal: str, label: str, task: str, peer_label: str, prev: str,
+    *,
+    handoff_mode: str = "align",
+    shared_constraints: str = "",
+    seed_context: str = "",
+    workspace_hint: str = "",
+) -> str:
+    """一轮接力的指令：总任务 + 共同约束 + 本轮任务 + 前置背景/改动摘要 + 对方上一轮的输出。"""
     parts = [
         f"【接力 · {label}】",
         f"总任务：{goal.strip()}",
-        f"你这一轮的任务：{task.strip()}",
     ]
+    if (shared_constraints or "").strip():
+        parts.append(f"【双方共同约束与接口契约】\n{shared_constraints.strip()}")
+    if (seed_context or "").strip():
+        parts.append(f"【主屏前置背景摘要（首轮注入）】\n{seed_context.strip()}")
+    parts.append(f"你这一轮的任务：{task.strip()}")
+    if handoff_mode == "independent_review":
+        parts.append(
+            "【交接方式：盲审独立复核】请独立依据任务目标、约束与实际代码/证据"
+            "进行验证，不要被对方的表述或预设结论带偏；发现漏洞直接指出。"
+        )
+    if (workspace_hint or "").strip():
+        parts.append(f"【当前工作区改动快照】\n{workspace_hint.strip()}")
     if prev.strip():
         parts.append(f"上一轮（{peer_label}）的输出：\n{prev.strip()}")
     else:
         parts.append("这是接力的第一轮，还没有上一轮输出。")
-    parts.append("请只完成你这一轮的任务，输出要能直接交给对方继续处理。")
+    parts.append(
+        "请完成你这一轮的任务，输出要能直接交给对方继续处理。"
+        f"（若目标已全部达成且无需继续交替，可在回复末尾附 {_RELAY_DONE_MARKER}；"
+        f"若本侧仍需继续自迭代一轮再交棒，可附 {_RELAY_CONTINUE_MARKER}）"
+    )
     return "\n\n".join(parts)
 
 

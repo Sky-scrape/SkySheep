@@ -366,6 +366,10 @@ async function renderTeamCfg() {
       <input type="number" data-f="max_members" min="1" max="8" class="num-sm" value="${d.max_members}">
       <span class="dim small">个（1-8；自动挑选队员时也不会超出）</span>
     </div>
+    <div class="toolcfg-row"><label>受控并行唤醒</label>
+      <input type="number" data-f="max_parallel_members" min="1" max="8" class="num-sm" value="${Number(d.max_parallel_members || 1)}">
+      <span class="dim small">个（1=严格串行；>1 时在隔离分支、纯顾问或路径不重叠时并发推进）</span>
+    </div>
     <div class="toolcfg-row"><label>单成员超时</label>
       <input type="number" data-f="member_timeout_s" min="10" class="num-sm" value="${d.member_timeout_s}">
       <span class="dim small">秒（单个队员发言/干活超过此时长按失败收尾，不拖垮整队）</span>
@@ -410,6 +414,7 @@ async function renderTeamCfg() {
     try {
       const r = await request("teamcfg.save", {
         max_members: num("max_members"),
+        max_parallel_members: num("max_parallel_members"),
         member_timeout_s: num("member_timeout_s"),
         max_rounds: num("max_rounds"),
         redo_limit: num("redo_limit"),
@@ -417,9 +422,10 @@ async function renderTeamCfg() {
         cron_resume_limit: num("cron_resume_limit"),
         isolated_tasks: !!form.querySelector('[data-f="isolated_tasks"]').checked,
       });
-      teamCfgStatus("✓ 已保存并生效：队员上限 " + r.max_members + "  单成员超时 " +
-        r.member_timeout_s + " 秒  轮次上限 " + r.max_rounds + "  打回上限 " +
-        r.redo_limit + "  停滞唤醒 " + r.stall_limit + "  无人值守续跑 " +
+      teamCfgStatus("✓ 已保存并生效：队员上限 " + r.max_members +
+        "  并行唤醒 " + (r.max_parallel_members || 1) + "  单成员超时 " +
+        r.member_timeout_s + " 秒  轮次上限 " + r.max_rounds + "  打回上限 " +
+        r.redo_limit + "  停滞唤醒 " + r.stall_limit + "  无人值守续跑 " +
         r.cron_resume_limit + " 次（对之后新建的团队生效）" + (r.isolated_tasks ? '  隔离执行已开启' : ""), true);
       renderTeamCfg(); // 回显 clamp 后的值：界面与 config.toml 保持一致
     } catch (e) {

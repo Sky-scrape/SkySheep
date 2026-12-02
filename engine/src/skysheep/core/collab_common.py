@@ -48,6 +48,9 @@ class MemberSpec:
     role: str = ""  # 身份预设 id（MEMBER_ROLES 键；空 = 普通成员）
     name: str = ""
     prompt: str = ""
+    # 圆桌按角色覆盖历史轮数：0 = 沿用全局 member_history_turns，>0 = 最近 N 轮，
+    # -1 = 仅看当前提问（零前置历史，防“从众/先入为主”锚定）
+    history_turns: int = 0
 
     @property
     def template_prompt(self) -> str:

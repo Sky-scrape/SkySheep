@@ -667,16 +667,13 @@ function trOnMsg(data) {
 
 function trOnTask(data) {
   if (!trTabVisible() || !trRoomMatches(data)) return;
-  // 事件里没有 deps/accept：与行上记住的旧数据合并后再重画（同团队卡口径）
+  // 事件与行上记住的旧数据合并后再重画（同团队卡共用 tcMergeTaskEvent）
   const row = trCard._ui.boardList.querySelector(`[data-task="${data.task_id}"]`);
   const prev = (row && row._task) || {};
-  tcUpsertTask(trCard, Object.assign({}, prev, {
-    id: data.task_id, title: data.title, assignee: data.assignee,
-    type: data.type, status: data.status, redo: data.redo,
-    detail: data.detail !== undefined ? data.detail : prev.detail,
-    source: data.source !== undefined ? data.source : prev.source,
-    auto_dispatch: data.auto_dispatch !== undefined ? data.auto_dispatch : prev.auto_dispatch,
-  }));
+  const merged = typeof tcMergeTaskEvent === "function"
+    ? tcMergeTaskEvent(prev, data)
+    : Object.assign({}, prev, { id: data.task_id, title: data.title, assignee: data.assignee, type: data.type, status: data.status, redo: data.redo });
+  tcUpsertTask(trCard, merged);
 }
 
 function trOnFinish(data) {

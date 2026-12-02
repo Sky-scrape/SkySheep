@@ -2,8 +2,8 @@
 
 > 本文件由 engine/tools/gen_ws_reference.py 自动生成，改协议后重跑 `uv run python tools/gen_ws_reference.py`，勿手改。
 
-- 生成时间：2026-12-02 00:09:13
-- 方法总数：350（本机专属 local_only 191 个）
+- 生成时间：2026-12-02 08:27:52
+- 方法总数：353（本机专属 local_only 193 个）
 - 说明：dispatch handler 的 docstring 首行；无 docstring 记「—」。
 - local_only：是 = 远程客户端（局域网 / Tailscale 持令牌）不可调用，仅桌面端本机可执行。
 
@@ -254,6 +254,7 @@
 | relay.dual_get | 是 | — |
 | relay.dual_run | 是 | — |
 | relay.dual_stop | 是 | — |
+| relay.dual_summarize | 是 | — |
 | hooks.get |  | — |
 | hooks.save | 是 | — |
 | hooks.test | 是 | — |
@@ -329,6 +330,8 @@
 | team.stop |  | — |
 | team.deliver |  | — |
 | team.takeover |  | — |
+| team.worktree_check |  | — |
+| team.worktree_merge | 是 | — |
 | team.log |  | — |
 | team.room |  | — |
 | team.template_list |  | — |

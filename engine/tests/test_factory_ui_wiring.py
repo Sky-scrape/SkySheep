@@ -156,7 +156,7 @@ def test_app_js_keyboard_guards_include_factory():
     assert "closeFactoryPage();" in js
     # 快捷键一律读同一个状态，避免逐处再加标志漏掉
     assert "function settingsOpenFlag() { return pageViewOpen(); }" in js
-    for needle in ('k === "f"', 'k === "k"', 'k === "w"', 'k === "Tab"'):
+    for needle in ('k === "f"', 'k === "k"', 'k === "w"', 'k === "tab"'):
         assert needle in js
     assert js.count("!pageViewOpen()") >= 5
 

@@ -1043,11 +1043,16 @@ function fillCronRow(li, t) {
     : t.last_status === "cancelled" ? "⏹" : "";
   // 正在跑的这一轮直接写在行上：不切到工厂看板也看得出在跑、能就地叫停
   const running = !!t.running_run_id;
+  const isWatch = t.schedule_type === "watch";
+  const schedLine = isWatch
+    ? escapeHtml(fmtCronSchedule(t)) + (running ? "  监听并执行中" : "  有新文件或改动时触发")
+    : `${escapeHtml(fmtCronSchedule(t))}  下次 ${fmtNextRun(t.next_run_at)}`;
   li.innerHTML =
     `<div class="cron-main">
        <span class="cron-title">${t.enabled ? "" : "⏸ "}${escapeHtml(t.name)}</span>
+       ${isWatch ? '<span class="chip safe-mark" title="目录里出现新文件或内容变化时自动执行">监听</span>' : ""}
        ${t.mode === "team" ? `<span class="chip safe-mark" title="定时团队：按模板「${escapeHtml(t.team_template || "")}」建队，AI 总管带队员协作">团队</span>` : ""}
-       <span class="cron-sched">${escapeHtml(fmtCronSchedule(t))}  下次 ${fmtNextRun(t.next_run_at)}</span>
+       <span class="cron-sched">${schedLine}</span>
        ${running
          ? `<span class="cron-last cron-running" data-run-since="${t.running_since || 0}">运行中 · 已跑 ${cronRunClock(Date.now() / 1000 - (t.running_since || 0))}</span>`
          : ""}
@@ -1184,10 +1189,11 @@ async function loadCron() {
   syncCronClock(); // 有在跑的才起秒表，没有就收掉
 }
 
-async function cronModal(existing) {
+async function cronModal(existing, opts = {}) {
   const isEdit = !!existing;
+  const isWatchInit = !isEdit && opts && opts.defaultType === "watch";
   const box = document.createElement("div");
-  const t = existing || { name: "", prompt: "", schedule_type: "interval",
+  const t = existing || { name: "", prompt: "", schedule_type: isWatchInit ? "watch" : "interval",
                           interval_minutes: 60, time_of_day: "09:00", weekday: 0,
                           allowed_tools: [], enabled: true, notify_channel: false,
                           mode: "agent", team_template: "",
@@ -1244,7 +1250,7 @@ async function cronModal(existing) {
   box.innerHTML = `
     <div class="cron-fields">
       <label>任务名</label>
-      <input id="cron-name" class="modal-input" type="text" placeholder="例如：每日项目状态汇总" value="${isEdit ? escapeHtml(t.name) : ""}">
+      <input id="cron-name" class="modal-input" type="text" placeholder="${isWatchInit ? "例如：监听下载目录新文件并归档" : "例如：每日项目状态汇总"}" value="${isEdit ? escapeHtml(t.name) : ""}">
       <label>任务形态</label>
       <select id="cron-mode" class="modal-input cron-select"${isEdit ? " disabled" : ""}>
         <option value="agent"${!isTeam ? " selected" : ""}>单会话 —— 一个 Agent 独立完成</option>
@@ -1287,7 +1293,7 @@ async function cronModal(existing) {
             <option value="workdays" ${t.schedule_type === "workdays" ? "selected" : ""}>工作日每天（周一至周五）</option>
             <option value="weekly" ${t.schedule_type === "weekly" ? "selected" : ""}>每周固定时间</option>
             <option value="cron" ${t.schedule_type === "cron" ? "selected" : ""}>Cron 表达式（高级）</option>
-            <option value="watch" ${t.schedule_type === "watch" ? "selected" : ""}>文件夹有变化时（高级）</option>
+            <option value="watch" ${t.schedule_type === "watch" ? "selected" : ""}>文件夹有新文件 / 变化时</option>
           </select>
         </div>
         <div id="cron-interval-wrap" class="cron-field">
@@ -1317,9 +1323,19 @@ async function cronModal(existing) {
           Cron 任务只在应用内调度，不能导出为系统计划任务。</p>
       </div>
       <div id="cron-watch-wrap" class="hidden">
+        <div class="cron-watch-presets" id="cron-watch-presets">
+          <span class="dim small">常用监听预设：</span>
+          <button type="button" class="rp-mini" data-watch-preset="archive">新文件自动分类归档</button>
+          <button type="button" class="rp-mini" data-watch-preset="pdf-table">新 PDF 抽取汇总入表</button>
+        </div>
         <label>监视目录</label>
-        <input id="cron-watch-dir" class="modal-input" type="text" spellcheck="false"
-               placeholder="例如：D:\下载\发票（目录必须已存在）">
+        <div class="model-line">
+          <input id="cron-watch-dir" class="modal-input" type="text" spellcheck="false"
+                 placeholder="例如：D:\下载\发票（目录必须已存在）">
+          ${typeof nativePickerAvailable === "function" && nativePickerAvailable()
+            ? '<button type="button" id="cron-watch-pick" class="btn-ghost">选择文件夹…</button>'
+            : ""}
+        </div>
         <label>文件匹配（glob）</label>
         <input id="cron-watch-glob" class="modal-input" type="text" spellcheck="false"
                placeholder="*.pdf（留空 = 目录内所有文件）">
@@ -1350,22 +1366,49 @@ async function cronModal(existing) {
   const syncType = () => {
     const v = box.querySelector("#cron-type").value;
     box.querySelector("#cron-interval-wrap").classList.toggle("hidden", v !== "interval");
-    // Cron 表达式自己一个输入框；HH:MM 只给每天/工作日/每周
+    // Cron 表达式与文件夹触发器都不显示 HH:MM 时间栏；时间只给每天/工作日/每周
     box.querySelector("#cron-time-wrap").classList.toggle(
-      "hidden", v === "interval" || v === "cron");
+      "hidden", v === "interval" || v === "cron" || v === "watch");
     box.querySelector("#cron-cron-wrap").classList.toggle("hidden", v !== "cron");
     box.querySelector("#cron-watch-wrap").classList.toggle("hidden", v !== "watch");
     // 星期几只给「每周」：整格隐藏，同行的「时间」会自动占满整行
     box.querySelector("#cron-weekday-wrap").classList.toggle("hidden", v !== "weekly");
   };
-  // 文件夹触发器规格回填（编辑既有 watch 任务时）
-  let watchSpec = { dir: "", glob: "*", debounce_s: 5 };
+  // 文件夹触发器规格回填（编辑既有 watch 任务时；新增 watch 且有当前项目目录时可作默认提示）
+  let watchSpec = { dir: isWatchInit && bootSnap && bootSnap.working_dir ? String(bootSnap.working_dir) : "", glob: "*", debounce_s: 5 };
   if (t.schedule_type === "watch") {
     try { watchSpec = { ...watchSpec, ...JSON.parse(t.time_of_day || "{}") }; } catch (e) { /* 坏值按空 */ }
   }
   box.querySelector("#cron-watch-dir").value = watchSpec.dir || "";
   box.querySelector("#cron-watch-glob").value = watchSpec.glob || "*";
   box.querySelector("#cron-watch-debounce").value = watchSpec.debounce_s ?? 5;
+  const watchPickBtn = box.querySelector("#cron-watch-pick");
+  if (watchPickBtn && typeof pickPath === "function") {
+    watchPickBtn.onclick = async () => {
+      const r = await pickPath("dir");
+      if (r && r.paths && r.paths[0]) box.querySelector("#cron-watch-dir").value = r.paths[0];
+    };
+  }
+  box.querySelectorAll("[data-watch-preset]").forEach((btn) => {
+    btn.onclick = () => {
+      const kind = btn.dataset.watchPreset;
+      if (kind === "archive") {
+        if (!box.querySelector("#cron-name").value.trim()) {
+          box.querySelector("#cron-name").value = "监听目录自动分类归档";
+        }
+        box.querySelector("#cron-watch-glob").value = "*";
+        box.querySelector("#cron-prompt").value =
+          "检查监视目录里新增或更新的文件，按文件主题/年月重命名并用 move_file 归档到对应子目录；如遇重要/无法确认的文件先保留在原地并汇报。";
+      } else if (kind === "pdf-table") {
+        if (!box.querySelector("#cron-name").value.trim()) {
+          box.querySelector("#cron-name").value = "新 PDF 抽取汇总";
+        }
+        box.querySelector("#cron-watch-glob").value = "*.pdf";
+        box.querySelector("#cron-prompt").value =
+          "读取监视目录中新增的 PDF 文件，抽取关键日期、金额、编号与核心摘要，增量追加整理到目录内的汇总表或摘要文档中。";
+      }
+    };
+  });
   box.querySelector("#cron-type").addEventListener("change", syncType);
   syncType();
   // 模型选择：服务下拉决定模型候选；服务为空（跟随全局）时禁用模型下拉
@@ -1425,7 +1468,7 @@ async function cronModal(existing) {
   box.querySelector("#cron-mode").addEventListener("change", syncMode);
   box.querySelector("#cron-template").addEventListener("change", checkTemplate);
   syncMode();
-  showModal(isEdit ? "编辑定时任务" : "新建定时任务", box, async () => {
+  showModal(isEdit ? "编辑定时任务" : (isWatchInit ? "新建文件夹监听" : "新建定时任务"), box, async () => {
     const name = box.querySelector("#cron-name").value.trim();
     const prompt = box.querySelector("#cron-prompt").value.trim();
     if (!prompt) throw new Error("任务指令不能为空");
@@ -1433,6 +1476,9 @@ async function cronModal(existing) {
     const cronExpr = box.querySelector("#cron-expr").value.trim();
     if (stype === "cron" && !cronExpr) {
       throw new Error("请填写 Cron 表达式（5 段：分 时 日 月 周）");
+    }
+    if (stype === "watch" && !box.querySelector("#cron-watch-dir").value.trim()) {
+      throw new Error("请填写或选择要监视的文件夹路径");
     }
     const mode = box.querySelector("#cron-mode").value;
     if (mode === "team" && !box.querySelector("#cron-template").value) {

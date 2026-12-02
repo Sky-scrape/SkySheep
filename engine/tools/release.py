@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -64,6 +65,7 @@ import tempfile
 import time
 import urllib.error
 import urllib.request
+import zipfile
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -553,6 +555,57 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _write_sha256_file(target: Path) -> tuple[str, Path]:
+    """为发布资产写出同目录 .sha256 校验文件（格式：`<64hex>  <文件名>`）。"""
+    digest = _sha256(target)
+    sha_path = target.with_name(target.name + ".sha256")
+    sha_path.write_text(f"{digest}  {target.name}\n", encoding="utf-8", newline="\n")
+    return digest, sha_path
+
+
+def _portable_zip(version: str) -> Path:
+    return _INSTALLER_DIR / f"SkySheep-{version}-win64-portable.zip"
+
+
+def _scoop_manifest_path() -> Path:
+    return _INSTALLER_DIR / "skysheep.scoop.json"
+
+
+def step_portable_zip() -> None:
+    """将 PyInstaller 冻结目录打成免安装便携版 .zip（内层单文件夹便于直接解压使用）。"""
+    version = pyproject_version()
+    if not _DIST_EXE.is_file():
+        raise RuntimeError(f"缺打包产物 {_DIST_EXE}（先完成 PyInstaller 打包与签名）")
+    _INSTALLER_DIR.mkdir(parents=True, exist_ok=True)
+    out = _portable_zip(version)
+    prefix = f"SkySheep-{version}-win64"
+    fd, tmp_name = tempfile.mkstemp(prefix=".portable-", suffix=".zip", dir=str(_INSTALLER_DIR))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        files = sorted(p for p in _DIST_DIR.rglob("*") if p.is_file())
+        with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for item in files:
+                rel = item.relative_to(_DIST_DIR).as_posix()
+                zf.write(item, f"{prefix}/{rel}")
+        tmp_path.replace(out)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    print(f"  产物：{out}（{len(files)} 个文件）")
+
+
+def step_portable_sha256() -> None:
+    """为便携版 .zip 生成同名 .sha256 校验附件。"""
+    version = pyproject_version()
+    zip_path = _portable_zip(version)
+    if not zip_path.is_file():
+        raise RuntimeError(f"缺便携包 {zip_path}（先完成便携版 .zip 打包阶段）")
+    digest, sha_path = _write_sha256_file(zip_path)
+    print(f"  {sha_path.name}")
+    print(f"  sha256 = {digest}")
+
+
 def step_sha256() -> None:
     """清单 §4-5：生成 <安装包名>.sha256（应用内更新链路按它校验）。"""
     version = pyproject_version()
@@ -563,12 +616,25 @@ def step_sha256() -> None:
             f"缺安装包 {exe}（installer/ 现有：{', '.join(found) or '无'}）"
             "——多半是版本号不一致，见上方 ISCC 阶段的校验"
         )
-    digest = _sha256(exe)
-    sha_path = exe.with_name(exe.name + ".sha256")
-    # 格式：<64位哈希>  <文件名>（两个空格；清单 §4-5 允许带文件名尾巴）
-    sha_path.write_text(f"{digest}  {exe.name}\n", encoding="utf-8", newline="\n")
+    digest, sha_path = _write_sha256_file(exe)
     print(f"  {sha_path.name}")
     print(f"  sha256 = {digest}")
+
+
+def step_scoop_manifest() -> None:
+    """联动 make_scoop_manifest 生成当版 Scoop bucket 清单 JSON。"""
+    scoop_script = Path(__file__).with_name("make_scoop_manifest.py")
+    spec = importlib.util.spec_from_file_location("skysheep_make_scoop", scoop_script)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"无法加载 {scoop_script}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    version = pyproject_version()
+    text = mod.build_manifest(version, mod.read_repo_slug(), mod.read_sha256(version))
+    out = _scoop_manifest_path()
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(text, encoding="utf-8", newline="\n")
+    print(f"  已写出 {out}")
 
 
 _RELEASE_NOTES_DIR = _REPO_ROOT / "docs" / "release-notes"
@@ -645,6 +711,17 @@ def step_upload(
     recorded = _read_text(sha, "安装包 SHA256 附件").split()
     if recorded != [expected, exe.name]:
         raise RuntimeError("安装包与 SHA256 附件不匹配，拒绝上传")
+    zip_path = _portable_zip(version)
+    zip_sha = zip_path.with_name(zip_path.name + ".sha256")
+    extra_assets: list[Path] = []
+    if zip_path.is_file() or zip_sha.is_file():
+        if not zip_path.is_file() or not zip_sha.is_file():
+            raise RuntimeError(f"便携包与校验附件不成对：{zip_path.name} / {zip_sha.name}")
+        if _read_text(zip_sha, "便携包 SHA256 附件").split() != [_sha256(zip_path), zip_path.name]:
+            raise RuntimeError("便携包与 SHA256 附件不匹配，拒绝上传")
+        extra_assets = [zip_path, zip_sha]
+    else:
+        raise RuntimeError(f"缺上传资产：{zip_path}（与 {zip_sha}）")
     git = shutil.which("git")
     if not git:
         raise RuntimeError("PATH 上找不到 git，无法校验发布提交")
@@ -689,15 +766,15 @@ def step_upload(
             cwd=_REPO_ROOT,
         )
 
-    print(f"  !! --upload 已指定：即将 gh release create v{version} 上传 2 个资产（发布清单 §4）")
+    assets = [exe, sha, *extra_assets]
+    print(f"  !! --upload 已指定：即将 gh release create v{version} 上传 {len(assets)} 个资产（发布清单 §4）")
     print("  !! 提醒：确认版本号四处一致已过、非同日重发；资产已存在时 gh 会报错，本脚本不做 --clobber 覆盖")
     cmd = [
         gh,
         "release",
         "create",
         f"v{version}",
-        str(exe),
-        str(sha),
+        *(str(p) for p in assets),
         "--verify-tag",
         "--title",
         f"SkySheep v{version}",
@@ -737,9 +814,12 @@ def build_steps(args: argparse.Namespace) -> list[Step]:
         Step("§3-3", "产物校验（exe 在位）", step_verify_artifacts),
         Step("§3-4", "signtool 签名打包产物（未配置证书自动跳过）", step_sign_app),
         Step("§3-3", "冒烟（临时 SKYSHEEP_HOME 起 exe，GET / 应 200）", step_smoke, "skip_smoke"),
+        Step("§3-5", "便携版 .zip 打包", step_portable_zip, "skip_portable"),
+        Step("§4-5", "便携版 .zip sha256 附件", step_portable_sha256, "skip_portable"),
         Step("§3-4", "ISCC 编译安装包", step_installer, "skip_installer"),
         Step("§3-4", "signtool 签名安装包（未配置证书自动跳过）", step_sign_installer, "skip_installer"),
         Step("§4-5", "安装包 sha256 附件", step_sha256, "skip_installer"),
+        Step("§3-6", "Scoop manifest 清单生成", step_scoop_manifest, "skip_installer"),
         Step(
             "§4-2/§4-3",
             "gh release create 上传（仅 --upload）",
@@ -787,12 +867,17 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--skip-installer",
         action="store_true",
-        help="跳过 ISCC 安装包与 sha256 附件两步（§3-4/§4-5）",
+        help="跳过 ISCC 安装包、sha256 附件与 Scoop manifest 生成（§3-4/§4-5）",
+    )
+    parser.add_argument(
+        "--skip-portable",
+        action="store_true",
+        help="跳过便携版 .zip 打包与 .sha256 附件两步",
     )
     parser.add_argument(
         "--upload",
         action="store_true",
-        help="全部阶段通过后 gh release create 上传安装包+sha256（§4）；不给则绝不发布",
+        help="全部阶段通过后 gh release create 上传安装包、便携版 zip 与 .sha256（§4）；不给则绝不发布",
     )
     parser.add_argument(
         "--notes-file",
@@ -804,7 +889,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="找不到 Release 正文时仍用占位正文上传（不推荐，会跳过正文自检）",
     )
     args = parser.parse_args(argv)
-    if args.upload and (args.skip_quality or args.skip_pack or args.skip_smoke or args.skip_installer):
+    if args.upload and (
+        args.skip_quality or args.skip_pack or args.skip_smoke or args.skip_installer or args.skip_portable
+    ):
         parser.error("--upload 不允许与任何 --skip-* 同用，发布资产必须经过本次完整构建与验证")
     return args
 
@@ -823,7 +910,7 @@ def main(argv: list[str] | None = None) -> int:
     done: list[str] = []
     for i, step in enumerate(steps, 1):
         head = f"[{i}/{len(steps)}] [清单{step.ref}] {step.title}"
-        if step.skip_flag and getattr(args, step.skip_flag):
+        if step.skip_flag and getattr(args, step.skip_flag, False):
             print(f"{head} —— 跳过（--{step.skip_flag.replace('_', '-')}）")
             continue
         print(head)
@@ -841,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     skipped = [
         f"[{i}] {s.title}"
         for i, s in enumerate(steps, 1)
-        if s.skip_flag and getattr(args, s.skip_flag)
+        if s.skip_flag and getattr(args, s.skip_flag, False)
     ]
     print(f"\n全部 {len(done)} 个已启用阶段通过。跳过：{'、'.join(skipped) if skipped else '无'}")
     return 0

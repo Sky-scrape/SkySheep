@@ -231,6 +231,8 @@ jobs:
           path: |
             engine/dist/SkySheep/SkySheep.exe
             engine/installer/*.exe
+            engine/installer/*.zip
             engine/installer/*.sha256
+            engine/installer/*.scoop.json
             if-no-files-found: error
           retention-days: 14

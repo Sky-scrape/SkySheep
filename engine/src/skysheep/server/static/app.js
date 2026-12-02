@@ -2147,7 +2147,7 @@ function wireProjectTasksPanel() {
   if (!input || input.dataset.wired) return;
   input.dataset.wired = "1";
   input.addEventListener("keydown", (e) => {
-    if (e.key !== "Enter") return;
+    if (imeComposing(e) || e.key !== "Enter") return;
     const title = input.value.trim();
     if (!title) return;
     input.disabled = true;
@@ -3077,6 +3077,7 @@ function startTabRename(t, el) {
     refreshSessions();
   };
   input.onkeydown = (e) => {
+    if (imeComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       finish(true);
@@ -3171,6 +3172,7 @@ function startInlineRename(s, li) {
     refreshSessions();
   };
   input.onkeydown = (e) => {
+    if (imeComposing(e)) return;
     if (e.key === "Enter") {
       e.preventDefault();
       finish(true);
@@ -3273,6 +3275,7 @@ document.getElementById("modal").addEventListener("keydown", (e) => {
 // 不做隐藏弹层之外的事；菜单/查找条有自己的 Esc 分支，互不影响。
 // Tab 在弹层内循环：焦点不会漏到被遮罩的背景内容上
 document.addEventListener("keydown", (e) => {
+  if (imeComposing(e)) return;
   if (e.key === "Escape" && modalOpen()) {
     e.preventDefault();
     document.getElementById("modal-cancel").click();
@@ -4011,393 +4014,6 @@ async function renderTrustState() {
   el.appendChild(go);
 }
 
-// ---------- 用量统计（设置页  仪表盘布局：统计磁贴 / Token 活动柱状图 / 模型用量环形图 / 会话排行） ----------
-let usageRangeDays = 14; // 范围 tabs 记忆在本窗口内
-let usageChartType = "bar"; // 图表类型：bar=柱状（默认）| line=折线；偏好存 ui.json 的 usage_chart
-// 统计口径：all=全部项目 + 快聊（默认）| project=仅当前项目；偏好存 ui.json 的 usage_scope。
-// 默认「全部」是刻意的：用量页是「我花了多少 tokens」的个人报表，只看当前项目时，
-// 新建/刚打开的项目里还没有会话，整页会显示 0（而下方「今日已用」是全局口径）。
-let usageScope = "all";
-
-function usageFmtTokens(n) {
-  n = n || 0;
-  if (n >= 1e8) return (n / 1e8).toFixed(2) + " 亿";
-  if (n >= 1e4) return (n / 1e4).toFixed(1) + " 万";
-  if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
-  return String(n);
-}
-
-function usageFmtDuration(seconds) {
-  const sec = Math.max(0, Math.round(seconds || 0));
-  if (sec < 60) return sec ? `${sec} 秒` : "—";
-  const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分钟`;
-  const h = Math.floor(min / 60);
-  return `${h} 小时 ${min % 60} 分`;
-}
-
-// 统计口径：按钮状态与口径说明按后端「实际生效」的 scope 回填（远端连接会被
-// 收敛成项目口径），别让按钮显示的和数字算的不是一回事
-function renderUsageScope(r) {
-  const tabs = document.getElementById("usage-scope-tabs");
-  if (!tabs) return;
-  const hasProject = !!(r && r.project_name);
-  const scope = (r && r.scope) || usageScope;
-  tabs.querySelectorAll("button").forEach((b) => {
-    b.classList.toggle("active", b.dataset.scope === scope);
-    if (b.dataset.scope === "project") {
-      b.disabled = !hasProject;
-      b.title = hasProject ? `只看当前项目「${r.project_name}」` : "当前没有打开的项目";
-    }
-  });
-  const note = document.getElementById("usage-scope-note");
-  if (note) {
-    note.hidden = false;
-    note.textContent = scope === "project"
-      ? `统计口径：仅当前项目「${(r && r.project_name) || ""}」（切到「全部」可看含快聊在内的总用量）`
-      : "统计口径：全部项目 + 快聊（跨项目合计；「今日已用」与预算是全局口径）";
-  }
-}
-
-function usageTiles(r) {
-  const days = r.by_day || [];
-  const total = (r.total_in || 0) + (r.total_out || 0);
-  const peak = Math.max(0, ...days.map((d) => (d.it || 0) + (d.ot || 0)));
-  // 峰值落在哪天：多天窗口里「峰值=累计」没有信息量，日期才有
-  const peakDay = days.reduce(
-    (best, d) => (!best || (d.it || 0) + (d.ot || 0) > (best.it || 0) + (best.ot || 0) ? d : best),
-    null,
-  );
-  const tile = (num, label, sub) =>
-    `<div class="usage-tile"><div class="ut-num">${num}</div>` +
-    `<div class="ut-label">${label}</div>` +
-    (sub ? `<div class="ut-sub">${sub}</div>` : "") + `</div>`;
-  const totalSub = `输入 ${usageFmtTokens(r.total_in)}  输出 ${usageFmtTokens(r.total_out)}` +
-    ((r.total_cached || 0) > 0 ? `  缓存命中 ${usageFmtTokens(r.total_cached)}` : "");
-  // 真实去重会话数（后端 COUNT(DISTINCT session_id)）：无项目态 by_session
-  // 被隐藏、项目态它被截到 12 条，这两种情况 length 都不是准确口径
-  const sessionCount = r.session_count != null ? r.session_count : (r.by_session || []).length;
-  return (
-    tile(usageFmtTokens(total), "累计 Token 数", totalSub) +
-    tile(usageFmtTokens(peak), "单日峰值 Token", peakDay ? `峰值在 ${escapeHtml(String(peakDay.day).slice(5))}` : "") +
-    tile(String(days.reduce((s, d) => s + ((d.it || 0) + (d.ot || 0) > 0 ? 1 : 0), 0)) + " 天", "有记录天数", `统计窗口 ${usageRangeDays} 天`) +
-    tile(String(sessionCount), "参与会话", (r.by_session || []).length ? "按 tokens 排行见下方" : "") +
-    tile(String(r.streak_current || 0) + " 天", "当前连续天数",
-      `最长连续 ${r.streak_longest || 0} 天`) +
-    tile(usageFmtDuration(r.longest_chat_seconds), "最长聊天时长",
-      "首条→末条消息跨度")
-  );
-}
-
-function usageTrendChart(r) {
-  const days = (r.by_day || []).slice().reverse(); // 按时间正序
-  const lg = document.getElementById("usage-trend-legend");
-  if (!days.length) {
-    if (lg) lg.innerHTML = "";
-    return '<p class="dim small" style="padding:12px">统计窗口内还没有用量记录——对话几轮后回来看。</p>';
-  }
-  const maxDay = Math.max(1, ...days.map((d) => (d.it || 0) + (d.ot || 0)));
-  // 日期标签最多显示 10 个（窄卡不挤）
-  const step = Math.max(1, Math.ceil(days.length / 10));
-  const showDate = (i) => i % step === 0 || i === days.length - 1;
-  let body;
-  if (usageChartType === "line") {
-    // 折线图：SVG 只画线与点（preserveAspectRatio=none 拉满容器宽），
-    // 日期标签用 HTML 行均分——SVG 内文字会被非等比拉伸变形，不能放里面。
-    // 点与标签都取「居中均分」坐标 (i+0.5)/n，与柱状图的列位置一致
-    const W = 1000, H = 200, PAD = 12;
-    const n = days.length;
-    const px = (i) => ((i + 0.5) / n) * W;
-    const py = (v) => H - PAD - (v / maxDay) * (H - 2 * PAD);
-    const poly = (key) => days.map((d, i) => `${px(i).toFixed(1)},${py(d[key] || 0).toFixed(1)}`).join(" ");
-    // 只有一个数据点时没有线可画：把孤点放大，别让窗口里只剩两粒看不清的点
-    const dotR = days.length === 1 ? 8 : 3.5;
-    const dots = (key, label) => days.map((d, i) =>
-      `<circle class="ut-pt ${key === "it" ? "in" : "out"}" cx="${px(i).toFixed(1)}" cy="${py(d[key] || 0).toFixed(1)}" r="${dotR}">` +
-      `<title>${escapeHtml(d.day)}  ${label} ${usageFmtTokens(d[key] || 0)}</title></circle>`).join("");
-    body =
-      '<div class="ut-line">' +
-      `<svg class="ut-line-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">` +
-      `<line class="ut-grid" x1="0" y1="${py(maxDay).toFixed(1)}" x2="${W}" y2="${py(maxDay).toFixed(1)}"></line>` +
-      `<line class="ut-grid" x1="0" y1="${py(maxDay / 2).toFixed(1)}" x2="${W}" y2="${py(maxDay / 2).toFixed(1)}"></line>` +
-      `<polyline class="ut-line-in" points="${poly("it")}"></polyline>` +
-      `<polyline class="ut-line-out" points="${poly("ot")}"></polyline>` +
-      dots("it", "输入") + dots("ot", "输出") +
-      "</svg>" +
-      '<div class="ut-line-dates">' +
-      days.map((d, i) =>
-        `<span class="ut-date">${showDate(i) ? escapeHtml(String(d.day).slice(5)) : ""}</span>`).join("") +
-      "</div></div>";
-  } else {
-    const bars = days.map((d, i) => {
-      const it = d.it || 0, ot = d.ot || 0;
-      const inH = Math.round((it / maxDay) * 100), outH = Math.round((ot / maxDay) * 100);
-      const label = showDate(i)
-        ? `<span class="ut-date">${escapeHtml(String(d.day).slice(5))}</span>`
-        : '<span class="ut-date"></span>';
-      return `<div class="ut-col" title="${escapeHtml(d.day)}  输入 ${usageFmtTokens(it)}  输出 ${usageFmtTokens(ot)}">` +
-        `<div class="ut-bar"><i class="ut-in" style="height:${inH}%"></i><i class="ut-out" style="height:${outH}%"></i></div>${label}</div>`;
-    }).join("");
-    body = `<div class="ut-chart">${bars}</div>`;
-  }
-  if (lg) {
-    lg.innerHTML =
-      '<span class="lg-dot in"></span>输入 tokens' +
-      '<span class="lg-dot out"></span>输出 tokens' +
-      `<span class="lg-total">合计 ${usageFmtTokens((r.total_in || 0) + (r.total_out || 0))}</span>`;
-  }
-  return body;
-}
-
-function usageDonut(r) {
-  const rows = (r.by_provider || []).filter((p) => (p.it || 0) + (p.ot || 0) > 0);
-  const el = document.getElementById("usage-models");
-  if (!rows.length) {
-    el.innerHTML = '<p class="dim small" style="padding:12px">还没有按服务的用量记录。</p>';
-    document.getElementById("usage-cost").textContent = "";
-    return;
-  }
-  const total = rows.reduce((s, p) => s + (p.it || 0) + (p.ot || 0), 0) || 1;
-  // 环形图分段（stroke-dasharray）；色板走 CSS 变量 --dm-c1..8（app.css 定义、
-  // 各主题各自调色——深色主题要提亮，写死色值会在夜墨下看不清）
-  const color = (i) => `var(--dm-c${(i % 8) + 1})`;
-  const R = 54, C = 2 * Math.PI * R;
-  let offset = 0;
-  const segs = rows.map((p, i) => {
-    const frac = ((p.it || 0) + (p.ot || 0)) / total;
-    const seg = `<circle class="dm-seg" cx="70" cy="70" r="${R}" fill="none"
-      style="stroke:${color(i)}" stroke-width="20"
-      stroke-dasharray="${(frac * C).toFixed(2)} ${(C - frac * C).toFixed(2)}"
-      stroke-dashoffset="${(-offset * C).toFixed(2)}"></circle>`;
-    offset += frac;
-    return seg;
-  }).join("");
-  const legend = rows.map((p, i) => {
-    const t = (p.it || 0) + (p.ot || 0);
-    const pct = Math.round((t / total) * 100);
-    const name = (p.model || p.provider || "?");
-    return `<div class="dm-row"><span class="lg-dot" style="background:${color(i)}"></span>` +
-      `<span class="dm-name" title="${escapeHtml(p.provider || "")} / ${escapeHtml(name)}">${escapeHtml(name)}</span>` +
-      `<span class="dm-val">${usageFmtTokens(t)} tokens</span>` +
-      `<span class="dm-pct">${pct}%</span></div>`;
-  }).join("");
-  el.innerHTML =
-    `<div class="dm-chart"><svg viewBox="0 0 140 140" role="img">` +
-    `<circle cx="70" cy="70" r="${R}" fill="none" stroke="var(--paper-sunken)" stroke-width="20"></circle>${segs}` +
-    `</svg><div class="dm-center"><b>${usageFmtTokens(total)}</b><span>tokens</span></div></div>` +
-    `<div class="dm-legend">${legend}</div>`;
-  document.getElementById("usage-cost").textContent =
-    r.has_price ? `估算费用 ¥${(r.cost || 0).toFixed(2)}` : "";
-}
-
-// 每日预算与当日用量（预算在 设置  高级  运行参数）：用量页给出现在离上限多远，
-// 达到上限时标黄点破「为什么 Agent 不发新消息」
-function renderUsageBudget(r) {
-  const el = document.getElementById("usage-budget");
-  if (!el) return;
-  const today = r.today || 0;
-  if (r.budget > 0) {
-    const over = today >= r.budget;
-    // 「今日已用」是全局口径（预算护栏是全局设置），页面上其余数字在项目态
-    // 只算当前项目——不标注的话两个数并排会被当成同一口径比较
-    el.textContent = `今日已用 ${usageFmtTokens(today)} tokens（全局）  预算 ${usageFmtTokens(r.budget)}` +
-      (over ? "  已达上限，Agent 暂停发送新消息（明天自动重置）" : "") +
-      "  在 高级  运行参数 里调整";
-    el.classList.toggle("warn", over);
-  } else {
-    el.textContent = `今日已用 ${usageFmtTokens(today)} tokens（全局）  未设每日预算（可在 高级  运行参数 里设置上限）`;
-    el.classList.remove("warn");
-  }
-  el.hidden = false;
-}
-
-// 轮级质量口径（usage.stats 的 quality 块）：轮成功率与工具报错率。
-// 列是 2026-11 才加的，旧记录三列全 0——没有 quality 或轮数为 0 就不展示，
-// 避免拿空数据算出「成功率 100%」的假象。
-function renderUsageQuality(r) {
-  const el = document.getElementById("usage-quality");
-  if (!el) return;
-  const q = r.quality;
-  if (!q || !(q.turns > 0)) {
-    el.hidden = true;
-    el.textContent = "";
-    return;
-  }
-  const rate = Math.round((q.turn_success_rate || 0) * 1000) / 10;
-  let text = `近 ${usageRangeDays} 天 ${q.turns} 轮：成功率 ${rate}%` +
-    `（失败 ${q.turns_failed || 0} 轮，主动停止不算失败）`;
-  if (q.tool_calls > 0) {
-    const errRate = Math.round((q.tool_error_rate || 0) * 1000) / 10;
-    text += ` · 工具调用 ${q.tool_calls} 次、报错 ${q.tool_errors || 0} 次（${errRate}%）`;
-  }
-  el.textContent = text;
-  el.hidden = false;
-}
-
-async function loadUsage() {
-  try {
-    const r = await request("usage.stats", { days: usageRangeDays, scope: usageScope });
-    // 后端可能把口径收敛（远端连接 / 没有打开项目）——以实际生效的为准
-    if (r.scope === "all" || r.scope === "project") usageScope = r.scope;
-    renderUsageScope(r);
-    document.getElementById("usage-tiles").innerHTML = usageTiles(r);
-    renderUsageBudget(r);
-    renderUsageQuality(r);
-    // 空态不要撑出 220px 的死空间：有记录才保留图表高度
-    const trendEl = document.getElementById("usage-trend");
-    trendEl.classList.toggle(
-      "empty",
-      !(r.by_day || []).some((d) => (d.it || 0) + (d.ot || 0) > 0),
-    );
-    trendEl.innerHTML = usageTrendChart(r);
-    usageDonut(r);
-    document.getElementById("usage-sessions").innerHTML = (r.by_session || [])
-      .map((s) => {
-        const total = (s.it || 0) + (s.ot || 0);
-        // sid 为空的行（子代理用量归属未知时记空串）点不开，不加 link 样式
-        const cls = s.sid ? "usage-row link" : "usage-row";
-        return `<div class="${cls}"${s.sid ? ` data-sid="${escapeHtml(s.sid)}"` : ""}>` +
-          `<span class="ud" title="${escapeHtml(s.title || "未命名")}">${escapeHtml((s.title || "未命名").slice(0, 22))}</span>` +
-          `<span class="un">${usageFmtTokens(total)} tokens</span></div>`;
-      }).join("") || "<p class='dim small'>暂无数据</p>";
-    loadUsageCollab();
-  } catch (e) {
-    document.getElementById("usage-tiles").innerHTML =
-      `<p class="dim small">加载失败: ${escapeHtml(e.message)}</p>`;
-  }
-}
-document.getElementById("usage-refresh").onclick = () => loadUsage();
-// 会话排行点击下钻：打开对应会话（委托绑定，列表随刷新整体重画）
-document.getElementById("usage-sessions").addEventListener("click", (e) => {
-  const row = e.target.closest(".usage-row.link");
-  if (!row || !row.dataset.sid) return;
-  const label = row.querySelector(".ud")?.textContent || "";
-  openTabForSession(row.dataset.sid, label);
-});
-document.querySelectorAll("#usage-range-tabs button").forEach((b) => {
-  b.onclick = () => {
-    usageRangeDays = Number(b.dataset.days) || 14;
-    document.querySelectorAll("#usage-range-tabs button").forEach((x) => x.classList.toggle("active", x === b));
-    loadUsage();
-  };
-});
-// 统计口径切换（全部 / 本项目）：落 ui.json 偏好，重拉整页（含协作成本）
-document.querySelectorAll("#usage-scope-tabs button").forEach((b) => {
-  b.onclick = () => {
-    usageScope = b.dataset.scope === "project" ? "project" : "all";
-    document.querySelectorAll("#usage-scope-tabs button").forEach((x) => x.classList.toggle("active", x === b));
-    saveUiPrefs({ usage_scope: usageScope });
-    loadUsage();
-  };
-});
-// 图表类型切换（柱状 / 折线）：即时重渲染，偏好落 ui.json（usage_chart）
-document.querySelectorAll("#usage-chart-tabs button").forEach((b) => {
-  b.onclick = () => {
-    usageChartType = b.dataset.chart === "line" ? "line" : "bar";
-    document.querySelectorAll("#usage-chart-tabs button").forEach((x) => x.classList.toggle("active", x === b));
-    saveUiPrefs({ usage_chart: usageChartType });
-    loadUsage();
-  };
-});
-
-// ---------- 协作成本看板（用量页）：按协作形态分列的 token / 轮次 / 估算费用 ----------
-// 形态由后端按会话消息里的协作标记判定（分不出的归「普通」）；色板走主题
-// 变量 --dm-c*（app.css 定义、各主题各自调色，写死色值会在深色主题下看不清）。
-const COLLAB_FORM_ORDER = ["normal", "roundtable", "team", "adversarial"];
-const COLLAB_FORM_LABELS = { normal: "普通", roundtable: "圆桌", team: "团队", adversarial: "对抗" };
-const COLLAB_FORM_COLORS = {
-  normal: "var(--dm-c1)", roundtable: "var(--dm-c6)",
-  team: "var(--dm-c2)", adversarial: "var(--dm-c3)",
-};
-
-function usageCollabGroup(title, buckets, hasPrice) {
-  const keys = COLLAB_FORM_ORDER;
-  const maxTotal = Math.max(1, ...keys.map(
-    (k) => ((buckets[k] || {}).in || 0) + ((buckets[k] || {}).out || 0)));
-  const rows = keys.map((k) => {
-    const d = buckets[k] || {};
-    const total = (d.in || 0) + (d.out || 0);
-    const w = total > 0 ? Math.max(3, Math.round((total / maxTotal) * 100)) : 0;
-    const cost = hasPrice ? `¥${(d.cost || 0).toFixed(2)}  ` : "";
-    const tip = `输入 ${usageFmtTokens(d.in || 0)}  输出 ${usageFmtTokens(d.out || 0)}` +
-      ((d.cached || 0) > 0 ? `  缓存命中 ${usageFmtTokens(d.cached)}` : "");
-    return `<div class="uc-row"${total > 0 ? "" : ' style="opacity:.55"'}>` +
-      `<span class="uc-dot" style="background:${COLLAB_FORM_COLORS[k]}"></span>` +
-      `<span class="uc-name">${COLLAB_FORM_LABELS[k]}</span>` +
-      `<span class="uc-bar"><i style="width:${w}%;background:${COLLAB_FORM_COLORS[k]}"></i></span>` +
-      `<span class="uc-val" title="${tip}">${usageFmtTokens(total)} tokens</span>` +
-      `<span class="uc-sub">${cost}${d.turns || 0} 轮  ${d.sessions || 0} 会话</span></div>`;
-  }).join("");
-  return `<div class="uc-group"><h4>${title}</h4>${rows}</div>`;
-}
-
-async function loadUsageCollab() {
-  const el = document.getElementById("usage-collab");
-  if (!el) return;
-  try {
-    const r = await request("usage.collab_report", { days: 30, scope: usageScope });
-    const hasPrice = !!r.has_price;
-    el.innerHTML = usageCollabGroup("今日", r.today || {}, hasPrice) +
-      usageCollabGroup(`近 ${r.days || 30} 天`, r.forms || {}, hasPrice);
-    const totalEl = document.getElementById("usage-collab-total");
-    if (totalEl) {
-      const f = r.forms || {};
-      totalEl.textContent = hasPrice ? `近 ${r.days || 30} 天估算 ${cost_sum(f)}` : "";
-    }
-    renderUsagePricing(r.pricing || {});
-  } catch (e) {
-    el.innerHTML = `<p class="dim small">加载失败: ${escapeHtml(e.message)}</p>`;
-  }
-}
-
-function cost_sum(f) {
-  const c = COLLAB_FORM_ORDER.reduce((s, k) => s + ((f[k] || {}).cost || 0), 0);
-  return `¥${c.toFixed(2)}`;
-}
-
-function renderUsagePricing(p) {
-  const el = document.getElementById("usage-pricing");
-  if (!el) return;
-  el.innerHTML =
-    '<div class="uc-price-tip">费用折算默认价目（元 / 百万 tokens）：填 0 表示不计价，' +
-    "留空表示不改动。想按服务用更准的单价，在 config.toml 的 " +
-    "[usage_pricing.providers.服务名] 里覆盖。</div>" +
-    '<div class="price-row">' +
-    `<input id="uc-price-in" type="number" min="0" step="0.1" value="${p.price_in || ""}" placeholder="输入价" title="每百万输入 tokens 的单价（元）" autocomplete="off">` +
-    `<input id="uc-price-out" type="number" min="0" step="0.1" value="${p.price_out || ""}" placeholder="输出价" title="每百万输出 tokens 的单价（元）" autocomplete="off">` +
-    `<input id="uc-price-cache" type="number" min="0" step="0.1" value="${p.price_cache || ""}" placeholder="缓存命中价" title="命中提示词缓存的输入单价（元）；留空 = 不区分缓存" autocomplete="off">` +
-    '</div><div class="uc-price-ops"><button id="uc-price-save" class="btn-ghost">保存价目</button>' +
-    '<span id="uc-price-status" class="dim small"></span></div>';
-  document.getElementById("uc-price-save").onclick = saveUsagePricing;
-}
-
-async function saveUsagePricing() {
-  const status = document.getElementById("uc-price-status");
-  const body = {};
-  const pairs = [
-    ["uc-price-in", "price_in", "输入价"],
-    ["uc-price-out", "price_out", "输出价"],
-    ["uc-price-cache", "price_cache", "缓存命中价"],
-  ];
-  for (const [id, key, label] of pairs) {
-    const v = document.getElementById(id).value.trim();
-    if (v === "") continue;
-    const n = Number(v);
-    if (!(n >= 0)) {
-      status.textContent = `${label}要是不小于 0 的数字`;
-      return;
-    }
-    body[key] = n;
-  }
-  try {
-    await request("usage.pricing_set", body);
-    status.textContent = "";
-    loadUsageCollab();
-  } catch (e) {
-    status.textContent = escapeHtml(e.message);
-  }
-}
-
 // ---------- 提示词：自定义提示词模板（输入 ~ 时展示；原名「快捷指令」，2.0 起更名并换触发符号） ----------
 let snippetsCache = [];
 
@@ -4900,6 +4516,7 @@ async function applyWorkspaceData({ snap, sessions, projects, snippets }) {
     window.__phoneHintShown = true;
     pushNotice("📱 手机控制模式", "你正在遥控电脑上的 SkySheep——聊天、批准确认、查看任务都在这里完成");
   }
+  if (typeof refreshActiveChatWelcome === "function") refreshActiveChatWelcome();
 }
 
 async function boot() {
@@ -5469,12 +5086,13 @@ let advRoles = (() => {
   } catch { /* 旧键也没有：全自动 */ }
   return {};
 })();
+const advRoleList = () =>
+  ["finder", "investigator", "advisor"].filter((r) => String(advRoles[r] || "").trim());
 // 显式指定的角色数（按钮徽记用）
-const advRolesPicked = () =>
-  ["finder", "investigator", "advisor"].filter((r) => String(advRoles[r] || "").trim()).length;
+const advRolesPicked = () => advRoleList().length;
 // 显式指定 → members 载荷（条目带 role 键，后端按角色直取）；全空 = 自动（不带 members）
 function advMembersPayload() {
-  const picked = advRolesPicked();
+  const picked = advRoleList();
   if (!picked.length) return undefined;
   return picked.map((r) => {
     const v = String(advRoles[r]).trim();
@@ -7238,6 +6856,7 @@ function paintHistorySlice(tab, messages, start, end) {
 // 长会话分批画时，用户很可能在分批期间往上翻了，这时不能把他拉回底部。
 function finishHistoryRender(tab, forceBottom) {
   attachHistoryOps(tab);
+  if (typeof renderChatWelcome === "function") renderChatWelcome(tab);
   // 滚动容器是 .chat-log（#chat 外层 overflow:hidden），滚 chatBox 从不生效——
   // 历史渲染完其实一直没滚到底
   if (forceBottom) tab.logEl.scrollTop = tab.logEl.scrollHeight;
@@ -8096,9 +7715,12 @@ inputEl.addEventListener("blur", () => setTimeout(hideInputMenu, 120));
 // （compositionend 后 500ms 内）的回车也拦掉——拼音候选上屏那一帧的回车
 // 在部分输入法里会先触发 keydown 再触发 compositionend，不拦就会「选完即发」。
 const IME_ENTER_GUARD_MS = 500;
+function imeComposing(e) {
+  return !!(e && (e.isComposing || e.keyCode === 229 || e.which === 229));
+}
 function imeEnterBlocked(e, el) {
   if (!e) return false;
-  if (e.isComposing || e.keyCode === 229 || e.which === 229) return true;
+  if (imeComposing(e)) return true;
   return !!(el && el._imeEndAt && Date.now() - el._imeEndAt < IME_ENTER_GUARD_MS);
 }
 function bindImeGuard(el) {
@@ -8276,7 +7898,7 @@ window.addEventListener("keydown", (e) => {
     return;
   }
   // Ctrl+Tab / Ctrl+Shift+Tab 在会话标签间循环切换（按展示序，即拖拽后的顺序）
-  if (k === "Tab" && (e.ctrlKey || e.metaKey) && !pageViewOpen()) {
+  if (k === "tab" && (e.ctrlKey || e.metaKey) && !pageViewOpen()) {
     e.preventDefault();
     cycleTab(e.shiftKey ? -1 : 1);
     return;
@@ -8424,6 +8046,7 @@ document.getElementById("find-input").addEventListener("input", (e) => {
   runFind._t = setTimeout(() => runFind(e.target.value), 200);
 });
 document.getElementById("find-input").addEventListener("keydown", (e) => {
+  if (imeComposing(e)) return;
   if (e.key === "Enter") { e.preventDefault(); stepFind(e.shiftKey ? -1 : 1); }
   if (e.key === "Escape") { e.preventDefault(); closeFindBar(); }
 });
@@ -8565,6 +8188,8 @@ document.getElementById("ag-next").onclick = () => shiftAgenda(1);
 document.getElementById("ag-today").onclick = () => { agAnchor = new Date(); renderAgendaView(); };
 
 document.getElementById("btn-cron-add").onclick = () => cronModal(null);
+const btnCronWatchAdd = document.getElementById("btn-cron-watch-add");
+if (btnCronWatchAdd) btnCronWatchAdd.onclick = () => cronModal(null, { defaultType: "watch" });
 
 document.getElementById("btn-pipeline-add").onclick = () => pipelineCreateModal();
 document.getElementById("btn-pipeline-import").onclick = () => pipelineImportModal({});
@@ -8822,6 +8447,7 @@ function closeFactoryView() {
 
 function openFactoryPage() {
   if (factoryOpen) return;
+  if (workbenchMode === "compact") setWorkbenchMode("full", true);
   if (settingsOpen) {
     // 从设置页进工厂：把设置视图的收尾走一遍（但不调用 petSettle 之外的对话刷新）
     settingsOpen = false;
@@ -8858,12 +8484,14 @@ function backToChat() {
   btnSettings.textContent = "⚙ 设置";
   // 对话区重新可见：地面回来了，小羊按新地面归位（设置页期间位置一直冻结着）
   petSettle();
+  if (typeof refreshActiveChatWelcome === "function") refreshActiveChatWelcome();
 }
 btnSettings.onclick = () => (settingsOpen ? backToChat() : openSettings());
 document.getElementById("factory-close").onclick = () => closeFactoryPage();
 
 // ---------- 接力工作台：作为右侧面板标签与聊天并排显示 ----------
 function openRelayWorkbench() {
+  if (workbenchMode === "compact") setWorkbenchMode("full", true);
   if (pageViewOpen()) backToChat();
   if (!document.getElementById("rp-page-relay")) return openSettings("skills"); // 接力说明卡在技能与工具页
   openRightTab("relay");
@@ -8929,6 +8557,7 @@ function swapSettingsPage(next) {
 }
 
 function showSettingsPage(target) {
+  if (target === "mods" && workbenchMode === "compact") setWorkbenchMode("full", true);
   // 主题 / 代码外观是「界面与通知」的二级页：侧栏仍高亮该入口，
   // 避免看起来像掉出了设置
   const navTarget = (target === "theme" || target === "code") ? "ui" : target;
@@ -9112,6 +8741,7 @@ if (settingsSearchInput) {
   // 索引缓存可能过时；一次聚焦重建一次，输入突发期间全部命中缓存。
   settingsSearchInput.addEventListener("focus", () => invalidateSettingsCardIndex());
   settingsSearchInput.addEventListener("keydown", (e) => {
+    if (imeComposing(e)) return;
     if (e.key === "Escape") {
       // 搜索框里的 Esc 先清检索，不再冒泡成「关闭设置页」
       e.stopPropagation();
@@ -9225,6 +8855,7 @@ document.getElementById("btn-rules-import").onclick = () => {
 
 document.getElementById("btn-rule-check").onclick = ruleCheckRun;
 document.getElementById("rule-check-text").addEventListener("keydown", (e) => {
+  if (imeComposing(e)) return;
   if (e.key === "Enter") {
     e.preventDefault();
     ruleCheckRun();
@@ -9690,6 +9321,7 @@ function startRpTabRename(id) {
     renderRightPanel();
   };
   input.onkeydown = (e) => {
+    if (imeComposing(e)) return;
     if (e.key === "Enter") { e.preventDefault(); finish(true); }
     else if (e.key === "Escape") { e.preventDefault(); finish(false); }
   };
@@ -10987,6 +10619,7 @@ let fileEdit = null;
 
 async function loadFiles(force) {
   if (filesLoaded && !force) return;
+  if (typeof loadFilesDocIndex === "function") loadFilesDocIndex();
   const tree = document.getElementById("files-tree");
   // 树里已有真实内容（目录/文件行）时不先清成「加载中…」：切项目/手动刷新都改为
   // 拉到新列表后一次性替换，旧的目录树全程留屏——先清后填会在面板里闪一段空白。
@@ -11086,12 +10719,13 @@ function renderFileHead() {
  *  二十六套主题，在桌面壳里像一个外来的系统弹窗；破坏性操作改用本弹层。
  *  danger=true 时确定按钮走危险色，且默认焦点落在「取消」，避免误按回车确认。
  */
+let _confirmChain = Promise.resolve();
 function confirmModal(arg1, arg2, arg3) {
   const optsStyle = arg2 && typeof arg2 === "object";
   const title = optsStyle ? (arg2.title || "请确认") : String(arg1 ?? "");
   const okText = optsStyle ? (arg2.okLabel || "确定") : (arg3 || "确定");
   const danger = optsStyle ? !!arg2.danger : false;
-  return new Promise((resolve) => {
+  const runConfirm = () => new Promise((resolve) => {
     const box = document.createElement("div");
     if (optsStyle) {
       const p = document.createElement("p");
@@ -11134,6 +10768,9 @@ function confirmModal(arg1, arg2, arg3) {
 
     if (danger) setTimeout(() => { if (modalOpen()) cancelBtn.focus(); }, 0);
   });
+  const next = _confirmChain.then(runConfirm, runConfirm);
+  _confirmChain = next.then(() => {}, () => {});
+  return next;
 }
 
 function confirmDiscard() {
@@ -11998,7 +11635,7 @@ document.getElementById("browser-reload").onclick = () => {
   setTimeout(() => { browserFrame.src = u; }, 30);
 };
 browserUrl.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") browserGo();
+  if (!imeComposing(e) && e.key === "Enter") browserGo();
 });
 
 // ---------- 预览分栏：浏览页从右侧面板搬进主区（与对话并排、可拖宽） ----------
@@ -12528,6 +12165,12 @@ async function initUiPrefs() {
   usageScope = prefs.usage_scope === "project" ? "project" : "all";
   document.querySelectorAll("#usage-scope-tabs button").forEach((x) =>
     x.classList.toggle("active", x.dataset.scope === usageScope));
+  // 工作台模式（compact=日常简洁默认 | full=完整工作台；升级前已在用接力自动延续 full）
+  const initWb = prefs.workbench_mode === "full" || prefs.workbench_mode === "compact"
+    ? prefs.workbench_mode
+    : (prefs.right_active === "relay" || (Array.isArray(prefs.right_tabs) && prefs.right_tabs.includes("relay")))
+      ? "full" : "compact";
+  applyWorkbenchMode(initWb);
   // 工厂偏好（调度看板默认 vs 厂区场景、作业区 vs 全景、目录折叠）：落盘 ui.json
   window.__factoryPrefs = {
     view: prefs.factory_view === "scene" ? "scene" : "board",
@@ -12653,6 +12296,7 @@ function setupResizer(el, key, compute, afterApply, opts) {
     if (!start) return;
     const orig = origin ? origin.value : null;
     start = null; lastApplied = null; pendingE = null;
+    detachEsc();
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     clearViz();
     if (orig != null) {
@@ -12663,20 +12307,22 @@ function setupResizer(el, key, compute, afterApply, opts) {
     if (o.onFinish) o.onFinish(orig, true);
   };
   const onEsc = (ev) => {
-    if (!start || ev.key !== "Escape" || ev.isComposing) return;
+    if (!start || ev.key !== "Escape" || imeComposing(ev)) return;
     ev.preventDefault();
     ev.stopPropagation();
     if (ev.stopImmediatePropagation) ev.stopImmediatePropagation();
     cancelDrag();
   };
-  window.addEventListener("keydown", onEsc, true);
-  // e 为空 = 异常收尾（cancel/丢捕获）：拿不到终点坐标，按已应用的最新值落盘
+  const attachEsc = () => window.addEventListener("keydown", onEsc, true);
+  const detachEsc = () => window.removeEventListener("keydown", onEsc, true);
+  // cancelDrag needs detachEsc too
   const finish = (e, cancelled) => {
     if (!start || (e && e.pointerId !== start.pointerId)) return;
     const v = cancelled
       ? (origin ? origin.value : null)
       : (e ? clamp(compute.value(start, e)) : lastApplied);
     start = null; lastApplied = null; pendingE = null;
+    detachEsc();
     if (rafId) { cancelAnimationFrame(rafId); rafId = 0; }
     clearViz();
     if (cancelled && origin && origin.value != null) {
@@ -12691,6 +12337,7 @@ function setupResizer(el, key, compute, afterApply, opts) {
     e.preventDefault();
     origin = { value: compute.base() };
     start = { x: e.clientX, y: e.clientY, base: origin.value, pointerId: e.pointerId };
+    attachEsc();
     try { el.setPointerCapture(e.pointerId); } catch (_) {}
     el.classList.add("active");
     // 轴按 key 的命名取（*_w 拖的是宽度 = 竖分隔线 = resizing-x；*_h 拖高度）：
@@ -13015,6 +12662,60 @@ let themeAutoDark = "night";
 let themeTimedFrom = "19:00";
 let themeTimedTo = "07:00";
 const HHMM_RE = /^([01]?\d|2[0-3]):[0-5]\d$/;
+
+// ---------- 工作台模式：日常简洁（默认收敛重入口）/ 完整工作台 ----------
+let workbenchMode = document.documentElement.getAttribute("data-workbench") === "full"
+  ? "full" : "compact";
+
+function applyWorkbenchMode(mode) {
+  workbenchMode = mode === "full" ? "full" : "compact";
+  document.documentElement.setAttribute("data-workbench", workbenchMode);
+  const sideBtn = document.getElementById("btn-workbench-mode");
+  if (sideBtn) {
+    sideBtn.textContent = workbenchMode === "compact"
+      ? "展开完整工作台（工厂 · 接力…）"
+      : "收起高阶入口（日常简洁）";
+  }
+  const railBtn = document.getElementById("rail-workbench");
+  if (railBtn) {
+    railBtn.classList.toggle("active", workbenchMode === "full");
+    railBtn.title = workbenchMode === "compact"
+      ? "工作台：日常简洁（点击展开工厂 · 接力）"
+      : "工作台：完整模式（点击切回日常简洁）";
+  }
+  const seg = document.getElementById("workbench-mode-seg");
+  if (seg) {
+    seg.querySelectorAll("button[data-wb]").forEach((b) =>
+      b.classList.toggle("active", b.dataset.wb === workbenchMode));
+  }
+  const hint = document.getElementById("workbench-mode-hint");
+  if (hint) {
+    hint.textContent = workbenchMode === "full"
+      ? "当前：完整工作台（已显示工厂看板、接力、Mods 扩展与操作回放）"
+      : "当前：日常简洁（已收敛工厂、接力、Mods 与宏回放）";
+  }
+}
+
+function setWorkbenchMode(mode, save = true) {
+  applyWorkbenchMode(mode);
+  if (save) saveUiPrefs({ workbench_mode: workbenchMode });
+}
+
+const wbSideBtn = document.getElementById("btn-workbench-mode");
+if (wbSideBtn) {
+  wbSideBtn.onclick = () => setWorkbenchMode(workbenchMode === "compact" ? "full" : "compact", true);
+}
+const wbRailBtn = document.getElementById("rail-workbench");
+if (wbRailBtn) {
+  wbRailBtn.onclick = () => setWorkbenchMode(workbenchMode === "compact" ? "full" : "compact", true);
+}
+const wbSeg = document.getElementById("workbench-mode-seg");
+if (wbSeg) {
+  wbSeg.querySelectorAll("button[data-wb]").forEach((b) => {
+    b.onclick = () => setWorkbenchMode(b.dataset.wb, true);
+  });
+}
+applyWorkbenchMode(workbenchMode);
 function timedInWindow() {
   const mins = (s, dft) => {
     if (!HHMM_RE.test(s || "")) return dft;
@@ -13589,992 +13290,6 @@ document.getElementById("memory-maintain-now").onclick = async (e) => {
   }
 };
 
-// ---------- 设置  局域网访问 ----------
-// 复制访问地址：局域网 / Tailscale 地址都是 http 明文，非安全上下文里
-// navigator.clipboard 不存在，统一走 execCommand 兜底
-async function copyAccessUrl(url, msgId) {
-  if (!url) return;
-  let ok = false;
-  try {
-    await navigator.clipboard.writeText(url);
-    ok = true;
-  } catch (e) {
-    try {
-      const ta = document.createElement("textarea");
-      ta.value = url;
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      ok = document.execCommand("copy");
-      ta.remove();
-    } catch (e2) { ok = false; }
-  }
-  const msg = document.getElementById(msgId);
-  if (msg) {
-    msg.textContent = ok ? "已复制，发到手机后用浏览器打开" : "✗ 复制失败，请手动长按地址复制";
-    msg.className = "io-msg " + (ok ? "ok" : "bad");
-  }
-}
-
-// 令牌验证失败的概览（lan / ts 共用一把令牌，展示同一条）
-function tokenFailureNote(failures) {
-  if (!failures || !failures.total) return "";
-  const recent = (failures.recent || []).map((f) =>
-    f.ip ? `${escapeHtml(f.ip)}（${new Date(f.ts * 1000).toLocaleString()}）` : ""
-  ).filter(Boolean).join("、");
-  return `<div class="lan-note bad">⚠ 自启动以来有 ${failures.total} 次令牌验证失败` +
-    (recent ? `，最近：${recent}` : "") +
-    "。不是你的操作的话，说明有人在试你的令牌——建议重新生成令牌。</div>";
-}
-
-// 已连接设备 + 最近访问（lan / ts 共用）：本机连接不列（没意义），
-// 远程连接带「断开」按钮（lan.kick，仅本机可用）
-function connectionsNote(conns) {
-  const remote = (conns || []).filter((c) => c.origin !== "local");
-  if (!remote.length) return "";
-  const rows = remote.map((c) => {
-    const where = c.origin === "tailscale" ? "远程（Tailscale）" : "局域网";
-    const ua = c.ua ? `　${escapeHtml(c.ua.split(")")[0] + ")")}` : "";
-    return `<div class="lan-note">  ${escapeHtml(c.ip)}（${where}，连于 ${new Date(c.connected_at * 1000).toLocaleString()}）${ua}
-      <button class="btn-ghost" data-kick="${escapeHtml(c.id)}" title="断开这台设备的连接">断开</button></div>`;
-  }).join("");
-  return `<div class="lan-note"><b>已连接设备（${remote.length}）</b></div>${rows}`;
-}
-
-function wireKickButtons() {
-  document.querySelectorAll("[data-kick]").forEach((btn) => {
-    btn.onclick = async () => {
-      if (!(await confirmModal("断开这台设备的连接？对方页面会断开，重新打开地址即可重连。",
-        { title: "断开设备", okLabel: "断开", danger: true }))) return;
-      try {
-        await request("lan.kick", { connection_id: btn.dataset.kick });
-        loadLanPanel();
-        loadTsPanel();
-      } catch (e) {
-        addNotice("操作失败: " + e.message);
-      }
-    };
-  });
-}
-
-function recentAccessNote(access) {
-  if (!access || !access.total) return "";
-  const rows = (access.recent || []).map((f) =>
-    `<div class="lan-note">  ${escapeHtml(f.ip || "")}（${f.where === "ws" ? "应用连接" : "页面访问"}，${new Date(f.ts * 1000).toLocaleString()}）</div>`
-  ).join("");
-  return `<div class="lan-note"><b>最近访问（自启动以来 ${access.total} 次）</b></div>${rows}`;
-}
-
-// 重新生成访问令牌：立即生效，旧地址/二维码/已登录的手机全部作废
-async function rotateAccessToken() {
-  if (!(await confirmModal("重新生成访问令牌？所有已发出的地址和二维码立即作废，手机需要用新地址重新打开。",
-    { title: "重新生成令牌", okLabel: "重新生成", danger: true }))) return;
-  try {
-    const r = await request("lan.rotate_token", {});
-    addNotice(r.note || "令牌已更换");
-    loadLanPanel();
-    loadTsPanel();
-  } catch (e) {
-    addNotice("操作失败: " + e.message);
-  }
-}
-
-// 固定服务端口（PWA / 固定地址的前提）：已安装的 PWA 把安装时的地址（含
-// 端口）固化进 start_url，端口随机时桌面一重启手机图标就打不开。0 = 恢复随机。
-function lanPortSettingHtml(st) {
-  // 说明文字单独一行：原来跟输入框、保存按钮挤同一条，按钮夹在「端口」和
-  // 「为什么需要固定端口」之间，读起来像半句话之后突然插了个按钮
-  return `
-    <div class="lan-note lan-port-row">服务端口：<input id="lan-port" class="lan-port-input" type="number" min="0" max="65535"
-      value="${st.port ? Number(st.port) : ""}" placeholder="随机"><button id="lan-port-save" class="btn-ghost">保存</button></div>
-    <div class="lan-note lan-port-hint">0 = 每次启动随机。要安装 PWA（添加到主屏幕）或长期使用固定地址，
-      先固定端口——否则重启 SkySheep 后手机图标打开的就是旧地址（连接失败）。保存后重启生效。</div>`;
-}
-
-async function saveLanPort() {
-  const input = document.getElementById("lan-port");
-  if (!input) return;
-  const raw = input.value.trim();
-  try {
-    const r = await request("lan.set_port", { port: Number(raw) || 0 });
-    if (r.note) addNotice(r.note);
-    // 固定端口与开关一样需要重启才生效：不给统一的重启横条，用户会以为
-    // 已立即生效（对 PWA 用户尤其误导，旧地址在重启前依然有效）
-    needsRestart();
-    loadLanPanel();
-    loadTsPanel();
-  } catch (e) {
-    addNotice("操作失败: " + e.message);
-  }
-}
-
-function wireLanPortSetting() {
-  const btn = document.getElementById("lan-port-save");
-  if (btn) btn.onclick = saveLanPort;
-}
-
-async function loadLanPanel() {
-  let st;
-  try { st = await request("lan.status"); } catch (e) {
-    // 读取失败不能再静默 return：用户会以为远程功能是关闭的，或看着空白
-    // 无从判断是断线、权限拒绝还是后端故障。在卡片内显式报错。
-    const info = document.getElementById("lan-info");
-    if (info) info.innerHTML = `<div class="lan-note">加载远程状态失败：${escapeHtml(e.message)}。请检查连接后点「刷新」。</div>`;
-    return;
-  }
-  const info = document.getElementById("lan-info");
-  const toggle = document.getElementById("lan-toggle");
-  toggle.checked = !!st.enabled;
-  const urls = (st.ips || []).map((ip) => `http://${ip}:${location.port}/?token=${st.token || "你的令牌"}`);
-  if (!st.enabled) {
-    info.innerHTML = `<div class="lan-note">${escapeHtml(st.note || "")}</div>` + lanPortSettingHtml(st);
-    wireLanPortSetting();
-    return;
-  }
-  info.innerHTML = `
-    <div class="lan-note">开启后<b>重启 SkySheep 生效</b>。同一 Wi-Fi 下的手机 / 平板用下面的地址访问
-      （首次打开自动记住令牌）：</div>
-    <div class="lan-url">${urls.map((u) => `<code>${escapeHtml(u)}</code>`).join("")}</div>
-    <div class="lan-body">
-      <div id="lan-qr" class="qr-box"></div>
-      <div class="lan-note">手机扫码直达，即可用完整界面遥控这台电脑上的 SkySheep
-        （聊天 / 批准确认 / 看任务进度）。二维码含访问令牌，<b>请勿截图外传</b>；地址是 http 明文传输，
-        只建议在可信网络使用——跨网络或不可信 Wi-Fi 请用「远程访问（Tailscale）」，链路端到端加密。<br>
-        手机连不上时先看 Windows 防火墙：首次弹出的授权要点「允许」，错过的话在防火墙设置里放行 SkySheep。<br>
-        ${st.port ? "" : "⚠️ 当前端口随机：<b>装 PWA 前先在下方固定端口</b>，否则重启后手机图标打开的是旧地址。<br>"}
-        <button id="lan-copy" class="btn-ghost" style="margin-top:6px">⧉ 复制地址</button>
-        <button id="lan-rotate" class="btn-ghost" style="margin-top:6px">⟳ 重新生成令牌</button>
-        <span id="lan-copy-msg" class="io-msg"></span>
-      </div>
-    </div>
-    ${lanPortSettingHtml(st)}
-    ${connectionsNote(st.connections)}
-    ${recentAccessNote(st.recent_access)}
-    ${tokenFailureNote(st.token_failures)}`;
-  wireLanPortSetting();
-  wireKickButtons();
-  const copyBtn = document.getElementById("lan-copy");
-  if (copyBtn) copyBtn.onclick = () => copyAccessUrl(urls[0] || "", "lan-copy-msg");
-  const rotateBtn = document.getElementById("lan-rotate");
-  if (rotateBtn) rotateBtn.onclick = () => rotateAccessToken();
-  if (urls.length && st.token) {
-    // 二维码库懒加载：就绪后画；期间面板若已重渲染（getElementById 落空）就放弃
-    ensureQrcode().then(() => {
-      const qrBox = document.getElementById("lan-qr");
-      if (!window.QRCode || !qrBox) return;
-      try {
-        new QRCode(qrBox, {
-          text: urls[0], width: 132, height: 132, correctLevel: QRCode.CorrectLevel.M,
-        });
-      } catch (e) { /* 二维码失败不影响地址文本 */ }
-    }).catch(() => { /* 二维码失败不影响地址文本 */ });
-  }
-}
-document.getElementById("lan-toggle").addEventListener("change", async (e) => {
-  if (e.target.checked && !(await confirmModal(
-    "开启手机控制？\n\n" +
-    "同一 Wi-Fi 下的设备凭令牌即可访问本机 SkySheep（完整界面与文件读写能力）；" +
-    "地址是 http 明文传输，令牌会显示在地址栏与二维码里。\n\n" +
-    "只建议在可信网络使用；跨网络请改用「远程访问（Tailscale）」。\n\n确定开启？",
-    { title: "开启手机控制", okLabel: "开启", danger: true }
-  ))) { e.target.checked = false; return; }
-  try {
-    const r = e.target.checked ? await request("lan.enable", {}) : await request("lan.disable");
-    addNotice(r.note || "手机控制设置已更新");
-    loadLanPanel();
-    needsRestart(); // LAN 开关要重启才生效：页顶横条提醒（可就地重启）
-  } catch (err) {
-    addNotice("操作失败: " + err.message);
-    e.target.checked = !e.target.checked;
-  }
-});
-
-// ---------- 设置  远程访问（Tailscale）：不在同一网络也能连回家 ----------
-async function loadTsPanel() {
-  let st;
-  try { st = await request("remote.status"); } catch (e) {
-    // 同 loadLanPanel：读取失败要可见，不静默留旧内容/空白
-    const info = document.getElementById("ts-info");
-    if (info) info.innerHTML = `<div class="lan-note">加载远程状态失败：${escapeHtml(e.message)}。请检查连接后点「刷新」。</div>`;
-    return;
-  }
-  const info = document.getElementById("ts-info");
-  const toggle = document.getElementById("ts-toggle");
-  toggle.checked = !!st.enabled;
-  const urls = (st.ips || []).map((ip) => `http://${ip}:${location.port}/?token=${st.token || "你的令牌"}`);
-  if (!st.enabled) {
-    info.innerHTML = `<div class="lan-note">${escapeHtml(st.note || "")}</div>`;
-    return;
-  }
-  if (!urls.length) {
-    info.innerHTML = `<div class="lan-note">⚠ 没检测到 Tailscale 地址（100.64 开头的虚拟网卡）。
-      请确认电脑上 Tailscale 已安装、已登录且正在运行，然后重启 SkySheep 再试。</div>`;
-    return;
-  }
-  info.innerHTML = `
-    <div class="lan-note">开启后<b>重启 SkySheep 生效</b>。手机登录同一 Tailscale 账号后，
-      在<b>任意网络</b>（含手机流量）用下面的地址访问，功能与同一 Wi-Fi 时完全一样：</div>
-    <div class="lan-url">${urls.map((u) => `<code>${escapeHtml(u)}</code>`).join("")}</div>
-    <div class="lan-body">
-      <div id="ts-qr" class="qr-box"></div>
-      <div class="lan-note">手机扫码直达。二维码含访问令牌，<b>请勿截图外传</b>；
-        只有你 Tailscale 账号里的设备能连进来，同一 Wi-Fi 下的陌生设备反而进不来。<br>
-        ${st.port ? "" : "⚠️ 当前端口随机：装 PWA（添加到主屏幕）前先在「手机控制」卡片固定服务端口，否则重启后手机图标打开的是旧地址。<br>"}
-        <button id="ts-copy" class="btn-ghost" style="margin-top:6px">⧉ 复制地址</button>
-        <button id="ts-rotate" class="btn-ghost" style="margin-top:6px">⟳ 重新生成令牌</button>
-        <span id="ts-copy-msg" class="io-msg"></span>
-      </div>
-    </div>
-    ${connectionsNote(st.connections)}
-    ${recentAccessNote(st.recent_access)}
-    ${tokenFailureNote(st.token_failures)}`;
-  wireKickButtons();
-  const copyBtn = document.getElementById("ts-copy");
-  if (copyBtn) copyBtn.onclick = () => copyAccessUrl(urls[0] || "", "ts-copy-msg");
-  const rotateBtn = document.getElementById("ts-rotate");
-  if (rotateBtn) rotateBtn.onclick = () => rotateAccessToken();
-  if (urls.length && st.token) {
-    ensureQrcode().then(() => {
-      const qrBox = document.getElementById("ts-qr");
-      if (!window.QRCode || !qrBox) return;
-      try {
-        new QRCode(qrBox, {
-          text: urls[0], width: 132, height: 132, correctLevel: QRCode.CorrectLevel.M,
-        });
-      } catch (e) { /* 二维码失败不影响地址文本 */ }
-    }).catch(() => { /* 二维码失败不影响地址文本 */ });
-  }
-}
-// 一键配置向导（P22）：探测本机 Tailscale 状态，直接说下一步做什么。
-// 只读探测（不装软件、不改配置）；「一切就绪但没开」时给出开启引导。
-const tsProbeBtn = document.getElementById("ts-probe");
-if (tsProbeBtn) tsProbeBtn.onclick = async () => {
-  const out = document.getElementById("ts-guide");
-  const set = (text, cls) => { if (out) { out.textContent = text; out.className = "io-msg " + (cls || ""); } };
-  set("正在检测本机 Tailscale…");
-  let r;
-  try { r = await request("remote.tailscale_probe"); }
-  catch (e) { set("✗ 检测失败：" + e.message, "bad"); return; }
-  const marks = {
-    install: "① 安装 Tailscale（tailscale.com/download）",
-    login: "② 打开 Tailscale 客户端登录，确认显示 Connected",
-    up: "③ 等它拿到 100.x 地址",
-    ready: "④ 打开上面的「开启」开关，然后重启 SkySheep",
-  };
-  const done = [r.installed, r.logged_in, (r.ips || []).length > 0, r.enabled];
-  const lines = [marks.install, marks.login, marks.up, marks.ready].map((m, i) =>
-    (done[i] ? "✓ " : "○ ") + m);
-  const sep = " ｜ ";
-  set(lines.join(sep) + sep + (r.hint || "") + (r.url ? sep + "地址：" + r.url : ""),
-      r.step === "ready" ? "ok" : "");
-  if (r.step === "ready" && !r.enabled) addNotice("Tailscale 一切就绪：打开「开启」开关并重启即可远程访问。");
-};
-
-document.getElementById("ts-toggle").addEventListener("change", async (e) => {
-  if (e.target.checked && !(await confirmModal(
-    "开启远程访问（Tailscale）？\n\n" +
-    "开启后，登录同一 Tailscale 账号的设备可在任意网络访问本机 SkySheep；" +
-    "链路端到端加密，比局域网 http 明文更安全，但令牌仍是唯一门锁。\n\n确定开启？",
-    { title: "开启远程访问", okLabel: "开启", danger: true }
-  ))) { e.target.checked = false; return; }
-  try {
-    const r = e.target.checked ? await request("remote.enable", {}) : await request("remote.disable");
-    addNotice(r.note || "远程访问设置已更新");
-    loadTsPanel();
-    needsRestart(); // Tailscale 开关要重启才生效
-  } catch (err) {
-    addNotice("操作失败: " + err.message);
-    e.target.checked = !e.target.checked;
-  }
-});
-
-// ---------- 一键重启：拉起新实例后旧进程优雅退出（LOCAL_ONLY，仅桌面本机可调） ----------
-// 需重启生效统一提醒：改了「重启才生效」的设置（LAN / Tailscale / 全局热键）后调用。
-// 横条常驻到用户重启或手动关掉；渠道启停不在此列（后端会立即重建渠道，热生效）。
-function needsRestart() {
-  const b = document.getElementById("restart-banner");
-  if (b) b.classList.remove("hidden");
-}
-document.getElementById("restart-banner-close").onclick = () => {
-  document.getElementById("restart-banner").classList.add("hidden");
-};
-document.getElementById("btn-app-restart").onclick = async () => {
-  if (!(await confirmModal("重启 SkySheep？未完成的对话轮会被中断，重启后窗口自动恢复。",
-    { title: "重启应用", okLabel: "重启" }))) return;
-  const msg = document.getElementById("app-restart-msg");
-  try {
-    await request("app.restart", {});
-    if (msg) {
-      msg.textContent = "⏳ 正在重启，稍候窗口会自动恢复…";
-      msg.className = "io-msg";
-    }
-  } catch (e) {
-    if (msg) {
-      msg.textContent = "✗ 重启失败：" + e.message;
-      msg.className = "io-msg bad";
-    }
-  }
-};
-
-// ---------- 设置  技能与工具：电脑控制（工具总开关，开关即保存） ----------
-// 开关决定对应工具是否注册给 Agent（打开即热生效）。它是「Agent 能用哪些工具」，
-// 不是「远程接入」能力，所以放在「内置工具」列表处；advanced.save 支持只提交
-// 要改的字段，其余高级参数保持不变。
-// 浏览器控制那份开关 2026-10-21 搬到了设置  浏览器控制页（那里一起管证书开关
-// 与浏览器数据），前端接线在 app-browser.js，走的是 browser.save。
-async function loadToolControl() {
-  let d;
-  try { d = await request("advanced.get"); } catch (e) { return; }
-  const c = document.getElementById("tool-computer-control");
-  if (c) c.checked = !!d.computer_control;
-}
-function toolControlStatus(statusId, text, ok = true) {
-  const st = document.getElementById(statusId);
-  if (!st) return;
-  st.textContent = text;
-  st.className = "card-status " + (ok ? "ok" : "bad");
-  st.hidden = !text;
-}
-async function saveToolControl(el, key, statusId) {
-  try {
-    const d = await request("advanced.save", { [key]: el.checked });
-    const c = document.getElementById("tool-computer-control");
-    if (c) c.checked = !!d.computer_control;
-    // 成功不提示：开关本身就是状态（此前会显一行绿色「已开启…」，太吵）；
-    // 失败才需要说明原因，比如配置写入被拒
-    toolControlStatus(statusId, "");
-    // 开关改变了 Agent 的工具清单：重渲染设置页，让「内置工具」列表同步
-    try { await renderSettings(); } catch (e) { /* 列表刷新失败不影响保存结果 */ }
-  } catch (e) {
-    el.checked = !el.checked;
-    toolControlStatus(statusId, "✗ 保存失败：" + e.message, false);
-  }
-}
-const toolComputerToggle = document.getElementById("tool-computer-control");
-if (toolComputerToggle) {
-  toolComputerToggle.addEventListener("change", (e) =>
-    saveToolControl(e.target, "computer_control", "tool-computer-status"));
-}
-
-// ---------- 设置  聊天机器人渠道（Bot Channel） ----------
-// 渠道是「受限遥控端」：能对话与审批，但不能改降低防护的开关（后端 dispatch 层也拦，
-// 这里不提供入口）。默认关闭；聊天渠道（飞书/微信）启用前必须把账号加入允许名单，
-// webhook 纯出站没有名单门槛（填了 URL 即为推送目标）。
-const CHANNEL_LABEL = { feishu: "飞书", weixin: "微信", webhook: "Webhook" };
-// 微信的凭据来自扫码（不是手填 Token），且会失效需重登
-let wxLoginQrcode = "";
-let wxLoginTimer = null;
-let wxLoginRefreshCount = 0; // 连续自动换新的二维码数（检测到扫描即清零），防止接口异常时无限重取
-let wxVerifyCode = ""; // 风控配对码：手机微信上显示的数字，轮询时随 verify_code 带回
-
-// 渠道卡片的操作结果就地显示，不走 addNotice。
-// 原因：设置页打开时对话区（#view-chat）是 hidden，而 addNotice 写进的是对话日志
-// ——在渠道页点「启用」「保存」「发测试消息」，提示全落在看不见的地方，用户只看到
-// 开关弹回去、按钮像没反应。这里把结果留在卡片上方，并把状态存进模块变量，
-// 使 loadChannelPanel() 重渲染后提示不丢。
-let channelMsgState = null; // {text, kind: "ok"|"bad"}
-
-function channelMsg(text, kind) {
-  channelMsgState = text ? { text, kind: kind || "" } : null;
-  renderChannelMsg();
-}
-
-function renderChannelMsg() {
-  const el = document.getElementById("channel-msg");
-  if (!el) return;
-  const st = channelMsgState;
-  el.hidden = !st;
-  el.textContent = st ? st.text : "";
-  el.className = "channel-msg" + (st && st.kind ? " " + st.kind : "");
-}
-
-async function loadChannelPanel() {
-  const box = document.getElementById("channel-panel");
-  if (!box) return;
-  let st;
-  try { st = await request("channel.status"); } catch (e) { return; }
-  const rows = st.channels || [];
-  if (!rows.length) {
-    box.innerHTML = `<div id="channel-msg" class="channel-msg" hidden></div>
-      <div class="channel-hint">尚未配置任何渠道。</div>`;
-    renderChannelMsg();
-    bindChannelEvents();
-    return;
-  }
-  box.innerHTML = `<div id="channel-msg" class="channel-msg" hidden></div>
-    <div class="channel-list">${rows.map((c) => channelCard(c)).join("")}</div>
-    <div class="channel-footer">
-      <span>审批等待：超时未回复自动拒绝</span>
-      <input id="channel-timeout" class="channel-input" type="number"
-        min="10" max="3600" value="${st.approve_timeout || 120}">
-      <span>秒</span>
-      <button id="channel-timeout-save" class="btn-ghost">保存</button>
-    </div>
-    <div class="channel-footer">
-      <label class="channel-opt">
-        <input type="checkbox" id="channel-perm-push" ${st.permission_push ? "checked" : ""}>
-        <span>权限请求推送到渠道（只提醒，确认仍在桌面端）</span>
-      </label>
-    </div>`;
-  renderChannelMsg();
-  bindChannelEvents();
-}
-
-// 微信的登录区：未登录展示二维码入口，已登录展示状态与重登/退出
-function weixinLoginBlock(c) {
-  const logged = !!c.has_login;
-  const needRelogin = c.extra && c.extra.need_relogin;
-  const status = logged
-    ? (needRelogin ? `<span class="channel-badge bad">登录已失效</span>`
-                   : `<span class="channel-badge on">已登录</span>`)
-    : `<span class="channel-badge">未登录</span>`;
-  return `<div class="channel-field">登录状态 ${status}</div>
-    <div class="channel-hint">${logged
-      ? "凭据保存在本机配置里。在手机微信里给机器人发消息即可开始对话。"
-      : "微信不用填 Token：点下方按钮生成二维码，用<b>手机微信扫描并在手机上确认</b>即可。"}</div>
-    <div class="channel-ops">
-      ${logged
-        ? `<button class="btn-ghost channel-wx-logout">退出登录</button>`
-        : `<button class="btn-ghost channel-wx-login">生成登录二维码</button>`}
-    </div>
-    <div id="wx-qr-area"></div>`;
-}
-
-function channelCard(c) {
-  const label = CHANNEL_LABEL[c.name] || c.name;
-  const isWebhook = c.name === "webhook";
-  // 状态做成一枚小徽标：已关闭 / 运行中 / 已启用但没跑起来。
-  // 适配器报 extra.connected === false 时（飞书长连接的“任务在跑、连接未建立”
-  // 这种中间态），不能只说「运行中」——那就又变成用户看不到原因的状态。
-  // webhook 是纯出站：没有后台轮询，「运行」恒为假，启用即就绪，不套聊天渠道的
-  // 「已启用但未运行」文案（那会让用户以为它坏了）。
-  const connDown = c.extra && c.extra.connected === false;
-  const badge = isWebhook
-    ? (c.enabled
-      ? '<span class="channel-badge on">已启用  只往外发</span>'
-      : '<span class="channel-badge">已关闭</span>')
-    : (c.running
-    ? (connDown
-      ? `<span class="channel-badge warn">已启用但未连上</span>`
-      : `<span class="channel-badge on">运行中</span>`)
-    : (c.enabled
-      ? `<span class="channel-badge warn">已启用但未运行</span>`
-      : `<span class="channel-badge">已关闭</span>`));
-  const err = c.error
-    ? `<div class="channel-hint bad">⚠ ${escapeHtml(c.error)}</div>`
-    : "";
-  const seen = (c.seen_sources || []).map((s) =>
-    `<div class="channel-src">
-       <span class="channel-hint">见过的来源</span>
-       <code>${escapeHtml(s.chat_id)}</code>
-       <span class="channel-hint">出现 ${s.count || 1} 次</span>
-       <button class="btn-ghost channel-claim" data-name="${c.name}"
-         data-id="${escapeHtml(s.chat_id)}">加入允许名单</button>
-     </div>`
-  ).join("");
-  const ids = (c.allowed_ids || []).join("\n");
-  // 凭据区按平台分流：飞书是手填 App ID + App Secret，微信是扫码登录，
-  // webhook 是推送地址 + 可选签名密钥（纯出站，没有入站凭据）
-  const credBlock = c.name === "weixin"
-    ? weixinLoginBlock(c)
-    : isWebhook
-    ? `<div class="channel-field">推送地址 URL</div>
-       <input class="channel-input channel-url" data-name="${c.name}" type="text"
-         placeholder="${c.has_url ? "已保存（留空则不修改）" : "https://example.com/hook"}">
-       <div class="channel-field">签名密钥（可选）</div>
-       <input class="channel-input channel-secret" data-name="${c.name}" type="password"
-         placeholder="${c.has_secret ? "已保存（留空则不修改）" : "留空不签名；填写后发送时附带 HMAC-SHA256 签名头供接收方验源"}">`
-    : `<div class="channel-field">App ID</div>
-       <input class="channel-input channel-appid" data-name="${c.name}" type="text"
-         placeholder="${c.has_app_id ? "已保存（留空则不修改）" : "cli_xxxxxxxxxxxxxxxx"}">
-       <div class="channel-field">App Secret</div>
-       <input class="channel-input channel-appsecret" data-name="${c.name}" type="password"
-         placeholder="${c.has_app_secret ? "已保存（留空则不修改）" : "从开发者后台复制 App Secret"}">`;
-  // 首次配置的顺序指引：启用不需要先填名单（机器人跑起来才能发现来源），
-  // 但名单为空时它对一切消息保持沉默，所以要提示用户「启用 → 发消息 → 回来认领」。
-  // webhook 没有入站，名单语义反转（留空 = 广播），不存在「认领」步骤
-  const needClaim = c.enabled && !isWebhook && !(c.allowed_ids || []).length;
-  const hint = isWebhook
-    ? "只往外发：启用后，定时与编排的运行摘要、每日运行日报会推送到这个地址；发送失败只记日志，不重试。"
-    : c.name === "weixin"
-    ? (needClaim
-      ? "已启用但名单还是空的：现在给机器人发一句话，下方出现「见过的来源」后点「加入允许名单」，它才会开始回复。"
-      : "登录后给机器人发一句话，然后点上方「加入允许名单」，就能拿到你的 OpenID。")
-    : (needClaim
-      ? "已启用但名单还是空的：现在在飞书里给机器人发一句话，下方出现「见过的来源」后点「加入允许名单」，它才会开始回复。"
-      : "在飞书里搜到你的机器人，给它发一句话，再点上方「加入允许名单」拿到你的 OpenID。");
-  // 允许名单的例值与叫法按平台区分：飞书与微信的 id 都是 OpenID 形态，写成纯数字会误导
-  const isWx = c.name === "weixin";
-  const idLabel = isWx ? "OpenID" : "OpenID / chat id";
-  const idPlaceholder = isWx ? "例如 oABC123xyz@im.wechat" : "例如 ou_7d8a6e6df7621556ce0d21922b676706ccs";
-  return `<div class="channel-card">
-    <div class="channel-head">
-      <span class="channel-title">${escapeHtml(label)}</span>
-      ${badge}
-      <label class="toggle-row"><input type="checkbox" class="channel-toggle" data-name="${c.name}"
-        ${c.enabled ? "checked" : ""}><span>启用</span></label>
-    </div>
-    ${err}
-    ${needClaim ? '<div class="channel-hint bad">⚠ 名单还是空的：现在机器人对一切消息保持沉默。先给它发一句话，再回来点「加入允许名单」。</div>' : ""}
-    ${credBlock}
-    ${isWebhook
-      ? '<div class="channel-hint">webhook 只发不收，不需要允许名单；启用并填好地址即生效。</div>'
-      : `<div class="channel-field">允许名单（每行一个 ${idLabel}；<b>空名单 = 拒绝一切</b>）</div>
-    <textarea class="channel-ids" data-name="${c.name}" rows="3"
-      placeholder="${idPlaceholder}">${escapeHtml(ids)}</textarea>
-    ${seen}
-    <label class="channel-opt">
-      <input type="checkbox" class="channel-approve" data-name="${c.name}"
-        ${c.approve_enabled ? "checked" : ""}>
-      <span>允许机器人改文件 / 跑命令（每次在聊天窗口确认）</span>
-    </label>
-    ${(c.tools_warning || "")
-      ? `<div class="channel-hint bad">⚠ ${escapeHtml(c.tools_warning)}</div>`
-      : ""}
-    ${(c.allowed_tools || []).length
-      ? `<div class="channel-hint">预授权：${escapeHtml((c.allowed_tools || []).join("、"))}</div>`
-      : ""}`}
-    <div class="channel-ops">
-      <button class="btn-ghost channel-save" data-name="${c.name}">保存</button>
-      <button class="btn-ghost channel-test" data-name="${c.name}">${isWebhook ? "发送测试推送" : "发测试消息"}</button>
-    </div>
-    <div class="channel-hint">${hint}</div>
-  </div>`;
-}
-
-// ---------- 微信扫码登录 ----------
-// 微信接口的 qrcode_img_content 是「要编码进二维码的链接」（扫码后打开的授权页），
-// 不是图片地址：直接塞进 <img src> 会因为返回的是网页而破图。这里用页面已加载的
-// vendor/qrcode.min.js 渲染（与局域网/Tailscale 二维码同一套），并保留链接兑底。
-function renderQrInto(elId, text) {
-  const box = document.getElementById(elId);
-  if (!box) return;
-  box.innerHTML = '<div class="channel-hint">二维码组件加载中…</div>';
-  ensureQrcode().then(() => {
-    if (!window.QRCode || !document.getElementById(elId)) return;
-    box.innerHTML = "";
-    try {
-      new QRCode(box, { text, width: 168, height: 168, correctLevel: QRCode.CorrectLevel.M });
-    } catch (e) {
-      box.innerHTML = `<div class="channel-hint bad">二维码生成失败：${escapeHtml(e.message)}</div>`;
-    }
-  }).catch(() => {
-    box.innerHTML = '<div class="channel-hint bad">二维码组件加载失败，请刷新页面重试</div>';
-  });
-}
-
-async function startWeixinLogin() {
-  const area = document.getElementById("wx-qr-area");
-  if (area) area.innerHTML = `<div class="channel-hint">正在获取二维码…</div>`;
-  let info;
-  try {
-    info = await request("channel.weixin_login_start");
-  } catch (e) {
-    if (area) area.innerHTML = `<div class="channel-hint bad">获取二维码失败：${escapeHtml(e.message)}</div>`;
-    return;
-  }
-  wxLoginQrcode = info.qrcode || "";
-  wxVerifyCode = ""; // 新码是新会话，旧配对码作废
-  const link = info.url || "";
-  if (area) {
-    if (!link) {
-      area.innerHTML = `<div class="channel-hint">没能取到二维码内容，请点「生成登录二维码」重试。</div>`;
-    } else {
-      area.innerHTML = `
-      <div class="wx-login">
-        <div id="wx-qr-box" class="wx-qr"></div>
-        <div class="wx-login-side">
-          <div class="channel-hint">用<b>手机微信</b>扫描左侧二维码，并在手机上确认登录。</div>
-          <div class="channel-hint" id="wx-qr-status">等待扫描…</div>
-          <div class="channel-hint">扫不出来？在手机微信里打开这个链接也可以继续：
-            <a href="${escapeHtml(link)}" target="_blank" rel="noreferrer noopener">打开微信登录链接</a></div>
-        </div>
-      </div>`;
-      renderQrInto("wx-qr-box", link);
-    }
-  }
-  pollWeixinLogin();
-}
-
-// 轮询扫码状态：服务器侧是长轮询（hold 最多 35 秒），间隔设小也不会空转
-function pollWeixinLogin() {
-  if (wxLoginTimer) clearTimeout(wxLoginTimer);
-  const tick = async () => {
-    if (!wxLoginQrcode) return;
-    let st;
-    try {
-      st = await request("channel.weixin_login_poll", {
-        qrcode: wxLoginQrcode,
-        verify_code: wxVerifyCode || undefined,
-      });
-    } catch (e) {
-      const el = document.getElementById("wx-qr-status");
-      if (el) el.textContent = "轮询失败：" + e.message;
-      wxLoginTimer = setTimeout(tick, 3000);
-      return;
-    }
-    const el = document.getElementById("wx-qr-status");
-    if (st.status === "confirmed") {
-      wxLoginQrcode = "";
-      wxVerifyCode = "";
-      channelMsg("微信登录成功", "ok");
-      loadChannelPanel();
-      return;
-    }
-    if (st.status === "error") {
-      // 服务器明确报错（如二维码失效）：把原因亮出来并停止，不能装作还在等待
-      wxLoginQrcode = "";
-      wxVerifyCode = "";
-      if (el) el.textContent = "扫码流程出错：" + (st.error || "未知错误") + "，请点「生成登录二维码」重试。";
-      return;
-    }
-    if (st.status === "binded") {
-      // 官方 binded_redirect：该微信已绑定过机器人，再扫不会成功
-      wxLoginQrcode = "";
-      wxVerifyCode = "";
-      if (el) el.textContent = "该微信已连接过此机器人，无需重复扫码。";
-      return;
-    }
-    if (st.status === "need_verifycode") {
-      // 风控配对码：手机微信上会显示数字，填进来继续；已填过再要就是输错了
-      const wrong = Boolean(wxVerifyCode);
-      if (el) {
-        el.innerHTML = (wrong ? "数字不匹配，请重新输入" : "请输入") +
-          "手机微信上显示的数字：" +
-          `<input id="wx-verify-input" class="modal-input" inputmode="numeric" maxlength="8" autocomplete="off"> ` +
-          `<button class="btn-ghost" id="wx-verify-ok">提交</button>`;
-        const submit = () => {
-          const inp = document.getElementById("wx-verify-input");
-          const v = inp ? String(inp.value || "").trim() : "";
-          if (!v) return;
-          wxVerifyCode = v;
-          pollWeixinLogin();
-        };
-        const ok = document.getElementById("wx-verify-ok");
-        const input = document.getElementById("wx-verify-input");
-        if (ok) ok.onclick = submit;
-        if (input) {
-          input.onkeydown = (ev) => { if (ev.key === "Enter") submit(); };
-          input.focus();
-        }
-      }
-      return; // 停在输入框上等用户提交，不继续轮询
-    }
-    if (st.status === "expired") {
-      // 过期自动换新码继续等，但限制连续次数；检测到扫描会清零计数
-      wxLoginQrcode = "";
-      wxVerifyCode = "";
-      if (!document.getElementById("wx-qr-area")) return; // 面板已关，别在后台空转
-      if (wxLoginRefreshCount >= 3) {
-        if (el) el.textContent = "二维码已过期，请点「生成登录二维码」重新开始。";
-        return;
-      }
-      wxLoginRefreshCount++;
-      if (el) el.textContent = "二维码已过期，正在自动重新生成…";
-      wxLoginTimer = setTimeout(startWeixinLogin, 1500);
-      return;
-    }
-    if (st.status === "scaned") { wxLoginRefreshCount = 0; wxVerifyCode = ""; } // 配对码被接受
-    if (el) el.textContent = st.status === "scaned" ? "已扫描，请在手机上确认…" : "等待扫描…";
-    wxLoginTimer = setTimeout(tick, 1000);
-  };
-  tick();
-}
-
-function bindChannelEvents() {
-  const wxLogin = document.querySelector(".channel-wx-login");
-  if (wxLogin) wxLogin.onclick = () => {
-    wxLoginRefreshCount = 0; // 手动重开视为新一轮，恢复自动换新额度
-    startWeixinLogin();
-  };
-
-  const wxLogout = document.querySelector(".channel-wx-logout");
-  if (wxLogout) wxLogout.onclick = async () => {
-    if (!(await confirmModal("退出登录后需要重新扫码才能使用微信渠道，继续吗？",
-      { title: "退出微信登录", okLabel: "退出登录", danger: true }))) return;
-    try {
-      await request("channel.weixin_logout");
-      channelMsg("已退出微信登录", "ok");
-    } catch (e) { channelMsg("退出失败: " + e.message, "bad"); }
-    loadChannelPanel();
-  };
-
-  const timeoutSave = document.getElementById("channel-timeout-save");
-  if (timeoutSave) timeoutSave.onclick = async () => {
-    const v = parseInt(document.getElementById("channel-timeout").value, 10) || 120;
-    try {
-      await request("channel.set_timeout", { approve_timeout: v });
-      channelMsg("");
-    } catch (e) { channelMsg("保存失败: " + e.message, "bad"); }
-    loadChannelPanel();
-  };
-
-  // 权限请求推渠道：只提醒、不审批。失败时把复选框退回原状，别让界面
-  // 显示一个其实没生效的开关。
-  const permPush = document.getElementById("channel-perm-push");
-  if (permPush) permPush.onchange = async (e) => {
-    const wanted = !!e.target.checked;
-    try {
-      await request("channel.set_permission_push", { enabled: wanted });
-      channelMsg(wanted
-        ? "已开启：权限请求会推到各渠道（不含审批按钮，确认仍在桌面端）"
-        : "已关闭权限请求推送", "ok");
-    } catch (err) {
-      e.target.checked = !wanted;
-      channelMsg("保存失败: " + err.message, "bad");
-    }
-  };
-
-  document.querySelectorAll(".channel-claim").forEach((btn) => {
-    btn.onclick = async () => {
-      const name = btn.dataset.name;
-      const ta = document.querySelector(`.channel-ids[data-name="${name}"]`);
-      const cur = (ta?.value || "").split("\n").map((s) => s.trim()).filter(Boolean);
-      if (!cur.includes(btn.dataset.id)) cur.push(btn.dataset.id);
-      if (ta) ta.value = cur.join("\n");
-      await saveChannel(name);
-    };
-  });
-
-  document.querySelectorAll(".channel-save").forEach((btn) => {
-    btn.onclick = () => saveChannel(btn.dataset.name);
-  });
-
-  document.querySelectorAll(".channel-test").forEach((btn) => {
-    btn.onclick = async () => {
-      const name = btn.dataset.name;
-      // webhook 是纯出站：没有 chat_id 概念，直接对配置的 URL 试发一条
-      if (name === "webhook") {
-        try {
-          const r = await request("channel.test", { name });
-          channelMsg(r.ok ? "测试推送已发出，去接收端看看"
-            : ("发送失败: " + (r.error || "未知原因")), r.ok ? "ok" : "bad");
-        } catch (e) { channelMsg("发送失败: " + e.message, "bad"); }
-        return;
-      }
-      const ta = document.querySelector(`.channel-ids[data-name="${name}"]`);
-      const first = (ta?.value || "").split("\n").map((s) => s.trim()).filter(Boolean)[0];
-      if (!first) { channelMsg("先在允许名单里填一个 chat id", "bad"); return; }
-      try {
-        const r = await request("channel.test", { name, chat_id: first });
-        channelMsg(r.ok ? "测试消息已发出，去聊天窗口看看" : ("发送失败: " + (r.error || "未知原因")),
-          r.ok ? "ok" : "bad");
-      } catch (e) { channelMsg("发送失败: " + e.message, "bad"); }
-    };
-  });
-
-  document.querySelectorAll(".channel-toggle").forEach((el) => {
-    el.onchange = async (e) => {
-      const name = e.target.dataset.name;
-      const label = CHANNEL_LABEL[name] || name;
-      // 启用前先把本卡片上的 Token / 名单落盘：常见操作是在输入框粘完 Token 就直接
-      // 勾「启用」，不点「保存」的话后端看到的还是没 Token 的旧配置，只会回「还没填
-      // Bot Token」——用户看到的是开关自动弹回去，以为功能坏了（“启用不了”）。
-      // 既然用户已经把凭据填在眼前，勾启用就默认他要用这份，替他存一下。
-      if (e.target.checked && !(await saveChannel(name, { silent: true }))) {
-        e.target.checked = false;
-        return;
-      }
-      // 名单是否为空按用户眼前输入框里的值算（重渲染后就取不到了）；
-      // webhook 没有入站名单语义，空名单即广播，不算「还没配完」
-      const idsEl = document.querySelector(`.channel-ids[data-name="${name}"]`);
-      const idsEmpty = name !== "webhook" && !(idsEl?.value || "").trim();
-      try {
-        if (e.target.checked) {
-          await request("channel.enable", { name });
-          channelMsg(`「${label}」已启用` + (idsEmpty
-            ? "。名单还是空的：先在聊天窗口给它发一句话，再回来点「加入允许名单」"
-            : (name === "webhook" ? "。到点的汇总推送会发往配置的 URL" : "")), "ok");
-        } else {
-          await request("channel.disable", { name });
-          channelMsg(`「${label}」已关闭`, "ok");
-        }
-      } catch (err) {
-        channelMsg(`「${label}」启用失败：` + err.message, "bad");
-        e.target.checked = !e.target.checked;
-      }
-      loadChannelPanel();
-    };
-  });
-}
-
-async function saveChannel(name, opts = {}) {
-  const tokenEl = document.querySelector(`.channel-token[data-name="${name}"]`);
-  const appIdEl = document.querySelector(`.channel-appid[data-name="${name}"]`);
-  const appSecretEl = document.querySelector(`.channel-appsecret[data-name="${name}"]`);
-  const urlEl = document.querySelector(`.channel-url[data-name="${name}"]`);
-  const secretEl = document.querySelector(`.channel-secret[data-name="${name}"]`);
-  const idsEl = document.querySelector(`.channel-ids[data-name="${name}"]`);
-  const approveEl = document.querySelector(`.channel-approve[data-name="${name}"]`);
-  const payload = {
-    name,
-    allowed_ids: idsEl ? idsEl.value : "",
-    approve_enabled: !!(approveEl && approveEl.checked),
-  };
-  // 留空 = 不修改已存的凭据（避免把密码框里的占位文本当成真凭据写回去）
-  if (tokenEl && tokenEl.value.trim()) payload.token = tokenEl.value.trim();
-  if (appIdEl && appIdEl.value.trim()) payload.app_id = appIdEl.value.trim();
-  if (appSecretEl && appSecretEl.value.trim()) payload.app_secret = appSecretEl.value.trim();
-  // webhook 的推送地址与签名密钥同一待遇：留空 = 不修改（空名单语义不受影响）
-  if (urlEl && urlEl.value.trim()) payload.url = urlEl.value.trim();
-  if (secretEl && secretEl.value.trim()) payload.secret = secretEl.value.trim();
-  try {
-    await request("channel.save", payload);
-  } catch (e) {
-    channelMsg("保存失败: " + e.message, "bad");
-    if (!opts.silent) loadChannelPanel();
-    return false;
-  }
-  // silent：供「勾启用时顺手落盘」用——调用方紧接着还要启停并自己重渲染，
-  // 这里就不再闪一次「已保存」、也不重复拉一次面板。
-  if (!opts.silent) {
-    channelMsg("");
-    loadChannelPanel();
-  }
-  return true;
-}
-
-// ---------- 语音输入：麦克风按钮（录音 → 转写 → 填入输入框） ----------
-// 录音走浏览器 MediaRecorder（WebView2 与普通浏览器都支持，opus/webm）；
-// 转写交给后端配置的服务（设置  语音输入）。不做 WebView2 内置 SpeechRecognition：
-// 实测它在 WebView2 里能 onstart 但永远拿不到结果（无 Google 服务）。
-const voiceBtn = document.getElementById("voice-btn");
-let voiceRecorder = null;
-let voiceChunks = [];
-let voiceTimer = null;
-let voiceSeconds = 0;
-let voiceBusy = false;
-let voiceFace = null; // 这次录音服务哪一面（null = 主栏，否则是分屏 pane）
-
-function voiceMicEl(face) {
-  return face ? face.el.querySelector('[data-role="voice"]') : voiceBtn;
-}
-function voiceReset(keepBusy = false) {
-  if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
-  voiceSeconds = 0;
-  if (!keepBusy) voiceBusy = false;
-  const btn = voiceMicEl(voiceFace);
-  if (btn) {
-    btn.classList.remove("recording", "busy");
-    btn.title = "语音输入：点击开始录音，再点一下结束并转成文字";
-  }
-  voiceFace = null;
-}
-
-async function voiceStart(face) {
-  voiceFace = face || null;
-  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-    addNotice("当前环境不支持录音（需要较新的浏览器内核）");
-    return;
-  }
-  let stream;
-  try {
-    stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-  } catch (e) {
-    const hint = e && e.name === "NotAllowedError"
-      ? "麦克风权限被拒绝：在系统设置  隐私与安全  麦克风里允许桌面应用访问"
-      : "麦克风不可用：" + (e && e.message ? e.message : e);
-    addNotice(hint);
-    return;
-  }
-  let mime = "audio/webm;codecs=opus";
-  try {
-    if (!MediaRecorder.isTypeSupported(mime)) {
-      mime = MediaRecorder.isTypeSupported("audio/webm") ? "audio/webm" : "";
-    }
-  } catch (e) { mime = ""; }
-  voiceChunks = [];
-  try {
-    voiceRecorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
-  } catch (e) {
-    addNotice("无法开始录音：" + (e && e.message ? e.message : e));
-    stream.getTracks().forEach((t) => t.stop());
-    return;
-  }
-  voiceRecorder.ondataavailable = (e) => {
-    if (e.data && e.data.size) voiceChunks.push(e.data);
-  };
-  voiceRecorder.onstop = () => {
-    stream.getTracks().forEach((t) => t.stop());
-    voiceUpload(voiceRecorder ? voiceRecorder.mimeType : mime);
-  };
-  voiceRecorder.start();
-  voiceSeconds = 0;
-  voiceBusy = true;
-  const mic = voiceMicEl(voiceFace);
-  if (mic) mic.classList.add("recording");
-  if (mic) mic.title = "正在录音：点击结束并转成文字";
-  const tick = () => {
-    voiceSeconds += 1;
-    if (mic) mic.title = `正在录音 ${voiceSeconds}s：点击结束并转成文字`;
-    if (voiceSeconds >= 120) voiceStop(); // 兜底上限，防止忘停
-  };
-  voiceTimer = setInterval(tick, 1000);
-}
-
-function voiceStop() {
-  if (voiceTimer) { clearInterval(voiceTimer); voiceTimer = null; }
-  try {
-    if (voiceRecorder && voiceRecorder.state !== "inactive") voiceRecorder.stop();
-  } catch (e) { /* 已停 */ }
-}
-
-async function voiceUpload(mime) {
-  if (!voiceChunks.length) {
-    voiceReset();
-    addNotice("没有录到声音（可能麦克风静音），再试一次");
-    return;
-  }
-  const blob = new Blob(voiceChunks, { type: mime || "audio/webm" });
-  voiceChunks = [];
-  const micEl = voiceMicEl(voiceFace);
-  if (micEl) micEl.classList.remove("recording");
-  if (micEl) micEl.classList.add("busy");
-  if (micEl) micEl.title = "正在识别…";
-  try {
-    const buf = await blob.arrayBuffer();
-    let bin = "";
-    const bytes = new Uint8Array(buf);
-    const CHUNK = 0x8000;
-    for (let i = 0; i < bytes.length; i += CHUNK) {
-      bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));
-    }
-    const audio = btoa(bin);
-    const r = await request("speech.transcribe", { audio, mime: blob.type });
-    const input = faceInputEl(voiceFace);
-    const text = (r.text || "").trim();
-    if (text) {
-      input.value = input.value ? input.value.replace(/\s*$/, " ") + text : text;
-      input.focus();
-      input.setSelectionRange(input.value.length, input.value.length);
-      input.dispatchEvent(new Event("input"));
-      autoGrowInput(input);
-      addNotice("已转成文字（" + r.provider + "）");
-    } else {
-      addNotice("没有识别到文字，再试一次");
-    }
-  } catch (e) {
-    addNotice("语音识别失败：" + (e && e.message ? e.message : e));
-  } finally {
-    voiceReset();
-  }
-}
-
-if (voiceBtn) {
-  voiceBtn.onclick = () => {
-    if (voiceBusy) {
-      if (voiceRecorder && voiceRecorder.state === "recording") {
-        voiceStop();
-      } else {
-        addNotice("正在识别上一条录音，稍等一下…");
-      }
-      return;
-    }
-    voiceStart();
-  };
-}
-
 // 技能页两个视图的按钮接线（openSkillManage / resetSkillView / renderSkillSummary
 // 的函数本体在 app-skills.js；该文件先于本文件加载，接线时已可引用）
 
@@ -14823,241 +13538,6 @@ document.getElementById("hook-test-kind").onchange = (e) => {
   const isStop = e.target.value === "stop";
   document.getElementById("hook-test-tool").style.display = isStop ? "none" : "";
   document.getElementById("hook-test-input-row").style.display = isStop ? "none" : "";
-};
-
-// ---------- 设置  运行中心：全局运行列表 + 权限队列 ----------
-// 按会话 id 打开主栏标签：从运行中心/权限队列跳转用。侧栏列表里找得到就复用
-// 它的数据；找不到（如分屏列独有的会话）直接用 id 打开（历史会懒加载）。
-async function activateSessionById(sid) {
-  if (!sid) return;
-  const li = document.querySelector(`#session-list li[data-sid="${CSS.escape(sid)}"]`);
-  if (li) { li.click(); return; }
-  openTabForSession(sid, "");
-}
-const RUN_STATE_META = {
-  queued:        { label: "排队中",   cls: "run-st-wait" },
-  thinking:      { label: "正在思考", cls: "run-st-run" },
-  tool_running:  { label: "正在执行工具", cls: "run-st-run" },
-  waiting_permission: { label: "等待确认", cls: "run-st-perm" },
-  retrying:      { label: "重试中",  cls: "run-st-warn" },
-  cancelled:     { label: "已取消",  cls: "run-st-dead" },
-  failed:        { label: "失败",    cls: "run-st-bad" },
-  completed:     { label: "已完成",  cls: "run-st-ok" },
-  partial:       { label: "部分完成", cls: "run-st-warn" },
-  interrupted:   { label: "已中断（应用重启）", cls: "run-st-bad" },
-};
-
-function runStateChip(state) {
-  const meta = RUN_STATE_META[state] || { label: state, cls: "" };
-  return `<span class="run-state ${meta.cls}">${escapeHtml(meta.label)}</span>`;
-}
-
-function fmtRunTime(ts) {
-  if (!ts) return "";
-  const d = new Date(ts * 1000);
-  const today = new Date();
-  const sameDay = d.toDateString() === today.toDateString();
-  const hm = `${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
-  return sameDay ? hm : `${d.getMonth() + 1}/${d.getDate()} ${hm}`;
-}
-
-async function loadRunsPage() {
-  const listBox = document.getElementById("runs-list");
-  const permBox = document.getElementById("perm-queue-box");
-  if (!listBox) return;
-  let runs = [], pending = [];
-  try {
-    const [r, pq] = await Promise.all([
-      request("runs.list", { limit: 100 }),
-      request("permission.queue", {}),
-    ]);
-    runs = r.runs || [];
-    pending = pq.pending || [];
-  } catch (e) {
-    listBox.innerHTML = `<p class="empty-hint">加载失败：${escapeHtml(e.message)}</p>`;
-    return;
-  }
-  // 权限请求队列（跨会话）：等待确认的运行置顶可见
-  if (pending.length) {
-    permBox.innerHTML = `
-      <h4>等待确认（${pending.length}）</h4>
-      ${pending.map((p) => `
-        <div class="run-row run-perm-row">
-          <span class="run-state run-st-perm">等待确认</span>
-          <span class="run-title">${escapeHtml(p.tool_name || "工具调用")}</span>
-          <span class="run-sub">${escapeHtml(p.detail || "")}</span>
-          <button class="btn-ghost run-goto" data-sid="${escapeHtml(p.session_id || "")}">去处理</button>
-        </div>`).join("")}`;
-    permBox.querySelectorAll(".run-goto").forEach((btn) => {
-      btn.onclick = () => {
-        const sid = btn.dataset.sid;
-        activateSessionById(sid).catch(() => {});
-      };
-    });
-  } else {
-    permBox.innerHTML = "";
-  }
-  if (!runs.length) {
-    listBox.innerHTML = '<p class="empty-hint">还没有运行记录。发一条消息、或派一个后台子代理任务后，这里会显示它的状态。</p>';
-    return;
-  }
-  listBox.innerHTML = runs.map((r) => {
-    const kindChip = r.kind === "subagent"
-      ? '<span class="chip">子代理</span>'
-      : '<span class="chip">主对话</span>';
-    const active = r.running;
-    const actions = [];
-    if (active) {
-      actions.push(`<button class="btn-ghost run-cancel" data-id="${escapeHtml(r.id)}">停止</button>`);
-    } else if (r.state === "failed" || r.state === "interrupted") {
-      if (r.retryable && r.retry_text) {
-        const label = r.kind === "subagent" ? "重跑" : "重发";
-        actions.push(`<button class="btn-ghost run-retry" data-id="${escapeHtml(r.id)}">${label}</button>`);
-      }
-    }
-    if (r.session_id) {
-      actions.push(`<button class="btn-ghost run-goto" data-sid="${escapeHtml(r.session_id)}">打开会话</button>`);
-    }
-    if (r.error) {
-      actions.push(`<button class="btn-ghost run-copy" data-err="${escapeHtml(r.error)}">复制错误</button>`);
-    }
-    return `
-      <div class="run-row" data-id="${escapeHtml(r.id)}">
-        <div class="run-main">
-          ${runStateChip(r.state)}
-          <span class="run-title">${escapeHtml(r.title || r.id)}</span>
-          ${kindChip}
-        </div>
-        <div class="run-sub">${escapeHtml(r.detail || "")}${r.error ? `  <span class="run-err">${escapeHtml(r.error)}</span>` : ""}</div>
-        <div class="run-meta">${fmtRunTime(r.created_at)}${r.tools_used ? `  工具 ${r.tools_used} 次` : ""}${r.retries ? `  重试 ${r.retries} 次` : ""}</div>
-        <div class="run-ops">${actions.join("")}</div>
-      </div>`;
-  }).join("");
-  listBox.querySelectorAll(".run-cancel").forEach((btn) => {
-    btn.onclick = async () => {
-      btn.disabled = true;
-      try { await request("runs.cancel", { run_id: btn.dataset.id }); await loadRunsPage(); }
-      catch (e) { addNotice("停止失败: " + e.message); btn.disabled = false; }
-    };
-  });
-  listBox.querySelectorAll(".run-retry").forEach((btn) => {
-    btn.onclick = async () => {
-      btn.disabled = true;
-      try {
-        const r = await request("runs.retry", { run_id: btn.dataset.id });
-        if (r.kind === "subagent") {
-          // 子代理重跑 = 后端按原 agent_type/prompt 重新派生任务，直接刷新列表
-          addNotice(`已按原任务重新派发子代理${r.task_id ? `（${r.task_id}）` : ""}`);
-          await loadRunsPage();
-          return;
-        }
-        // 重发 = 把原文在同会话再发一次：切到该会话、填进输入框、走正常发送
-        if (r.session_id) await activateSessionById(r.session_id).catch(() => {});
-        if (r.text) {
-          const input = document.getElementById("input");
-          input.value = r.text;
-          input.dispatchEvent(new Event("input"));
-          await send();
-        }
-        backToChat();
-      } catch (e) { addNotice("重发失败: " + e.message); btn.disabled = false; }
-    };
-  });
-  listBox.querySelectorAll(".run-copy").forEach((btn) => {
-    btn.onclick = async () => {
-      try { await navigator.clipboard.writeText(btn.dataset.err); btn.textContent = "已复制"; }
-      catch { addNotice("复制失败，请手动选中错误文本"); }
-    };
-  });
-  listBox.querySelectorAll(".run-goto").forEach((btn) => {
-    btn.onclick = () => {
-      const sid = btn.dataset.sid;
-      activateSessionById(sid).then(backToChat).catch(() => {});
-    };
-  });
-}
-document.getElementById("runs-refresh").onclick = () => loadRunsPage();
-
-// ---- 设置·运行中心·运行巡检卡（automation.inspect_status / inspect_save / inspect_now）----
-// 读写都走既有 WS 方法（_dispatch_automation.py 已注册，改设置仅本机）；方法不可用
-// （旧后端 / 远端被拒）时整卡保持初始 hidden，不报错打扰——与日报开关行同姿态。
-
-function renderRunInspectCard(st) {
-  const card = document.getElementById("run-inspect-card");
-  if (!card || !st) return;
-  card.classList.remove("hidden");
-  const q = (id) => document.getElementById(id);
-  const enabled = q("run-inspect-enabled");
-  const interval = q("run-inspect-interval");
-  const hours = q("run-inspect-hours");
-  if (enabled) enabled.checked = st.enabled === true;
-  if (interval) interval.value = String(st.interval_hours ?? 12);
-  if (hours) hours.value = String(st.hours ?? 24);
-  const last = q("run-inspect-last");
-  if (last) {
-    if (!st.last_at) {
-      last.textContent = "还没有巡检过：点「立即巡检」手动跑一次，或开启自动巡检等它到点。";
-    } else {
-      const when = new Date(st.last_at * 1000).toLocaleString();
-      last.textContent = `上次巡检 ${when}：${st.last_summary || "（无结论）"}`;
-      last.title = st.last_report || "";
-    }
-  }
-}
-
-async function loadRunInspectCard() {
-  let st;
-  try {
-    st = await request("automation.inspect_status", {});
-  } catch (e) {
-    return; // 旧后端 / 远端被拒：维持初始 hidden
-  }
-  renderRunInspectCard(st || {});
-}
-
-async function saveRunInspectCard(patch) {
-  try {
-    const st = await request("automation.inspect_save", patch);
-    renderRunInspectCard(st || {});
-  } catch (e) {
-    addNotice("巡检设置保存失败: " + e.message);
-    loadRunInspectCard();
-  }
-}
-
-document.getElementById("run-inspect-enabled").onchange = (e) =>
-  saveRunInspectCard({ enabled: e.target.checked });
-document.getElementById("run-inspect-interval").onchange = (e) => {
-  const v = parseInt(e.target.value, 10);
-  if (Number.isFinite(v)) saveRunInspectCard({ interval_hours: v });
-};
-document.getElementById("run-inspect-hours").onchange = (e) => {
-  const v = parseInt(e.target.value, 10);
-  if (Number.isFinite(v)) saveRunInspectCard({ hours: v });
-};
-document.getElementById("run-inspect-now").onclick = async () => {
-  const btn = document.getElementById("run-inspect-now");
-  const last = document.getElementById("run-inspect-last");
-  if (btn) { btn.disabled = true; }
-  if (last) last.textContent = "正在巡检…（读运行记录并调用一次模型，最长 90 秒）";
-  try {
-    const r = await request("automation.inspect_now", {});
-    if (r && r.ok) {
-      addNotice("巡检完成，结论已更新到卡片里");
-    } else {
-      const why = {
-        too_few_runs: "最近完成的运行不足 3 次，样本太少暂不巡检",
-        no_provider: "没有可用模型：先在「模型服务」配置 API Key",
-        provider_error: "模型调用失败，详情见日志",
-        empty: "模型没有返回有效结论",
-      }[r && r.reason] || "巡检没有产出结论";
-      addNotice("巡检未执行：" + why);
-    }
-  } catch (e) {
-    addNotice("巡检失败: " + e.message);
-  }
-  await loadRunInspectCard();
-  if (btn) btn.disabled = false;
 };
 
 // 设置·高级（运行参数 / 目录限制 / 信任清单）的函数本体在 app-advanced.js；
@@ -15518,369 +13998,3 @@ document.getElementById("btn-mod-template").onclick = async () => {
     navigator.serviceWorker.register("/sw.js").catch(function () {});
   });
 })();
-
-// ============================================================
-// 全局命令面板（Ctrl+K）
-// 纯前端快启入口：呼出一个可搜索的动作清单，动作全部来自本文件与各
-// app-*.js 模块的既有全局函数与既有入口（新建会话 / 协作模式 / 主题 /
-// 设置页与设置卡 / 右面板页签 / 工厂看板 / 导出诊断包 / 最近会话），
-// 不新增任何后端方法；「导出诊断包」与 设置  关于 的按钮走同一个
-// app.export_diagnostics。面板 DOM 骨架在 index.html（#palette），
-// 样式在 app.css 的「全局命令面板」段。
-//
-// 交互：Ctrl+K 呼出 / 再按关闭（分发在本文件上方的快捷键总控里）；
-// Esc 关闭；↑↓ 选择（到头绕回）；Enter 执行；输入即子串过滤（大小写
-// 不敏感，标签 + 关键词）；点面板外关闭。会话清单在每次打开时异步拉取
-// （本机优先跨项目，远程端被门控拒绝就退回当前项目），拉到前先陈列
-// 静态命令，拉到后并入清单。
-// ============================================================
-
-// ---------- 命令面板：DOM 与状态 ----------
-const paletteEl = document.getElementById("palette");
-const paletteInputEl = document.getElementById("palette-input");
-const paletteListEl = document.getElementById("palette-list");
-let paletteItems = [];  // 本次打开的全量动作 {label, hint, tag, group, kwd, primary, run}
-let paletteShown = [];  // 过滤后的可见动作（paletteItems 的子集，下标对齐选中行）
-let paletteSel = 0;     // 当前高亮行（paletteShown 下标）
-let paletteOn = false;  // 面板开着吗（DOM hidden 之外的一份状态：会话异步回填时判）
-
-// 默认（空查询）陈列上限：主命令太多会淹没会话，超出部分输入即达
-const PALETTE_DEFAULT_CMDS = 20;
-const PALETTE_DEFAULT_SESS = 8;
-const PALETTE_FILTER_CAP = 60;
-
-function togglePalette() {
-  if (paletteOn) closePalette();
-  else openPalette();
-}
-
-function openPalette() {
-  if (!paletteEl || !paletteInputEl || !paletteListEl) return;
-  paletteOn = true;
-  paletteEl.classList.remove("hidden");
-  paletteInputEl.value = "";
-  paletteSel = 0;
-  // 每次打开重建静态动作：设置导航文案 / 协作与主题的「当前」标记都可能变
-  paletteItems = paletteBaseItems();
-  palettePaint();
-  paletteInputEl.focus();
-  // 会话异步并入：期间面板可能已被关掉，回填前再看一眼状态
-  paletteSessionItems().then((sess) => {
-    if (!paletteOn) return;
-    paletteItems = paletteItems.concat(sess);
-    palettePaint();
-  });
-}
-
-function closePalette() {
-  paletteOn = false;
-  if (paletteEl) paletteEl.classList.add("hidden");
-  if (paletteInputEl) paletteInputEl.value = "";
-}
-
-// 面板打开时 Esc 随时能关（焦点可能不在搜索框里）：捕获阶段拦下，
-// 不让上方窗口级 Esc（关设置页 / 停止运行）跟着触发
-document.addEventListener("keydown", (e) => {
-  if (!paletteOn) return;
-  if (e.key === "Escape") {
-    e.preventDefault();
-    e.stopPropagation();
-    closePalette();
-  }
-}, true);
-
-// 点面板外关闭（mousedown：与菜单类交互一致，点选动作项也不会先触发这里）
-document.addEventListener("mousedown", (e) => {
-  if (!paletteOn) return;
-  if (paletteEl && paletteEl.contains(e.target)) return;
-  closePalette();
-});
-
-// ---------- 动作清单：静态命令 ----------
-function paletteBaseItems() {
-  const items = [];
-  // 协作模式等对话内动作：先回对话视图，让输入区的协作徽章可见可再点
-  const backToChatFirst = () => { if (pageViewOpen()) backToChat(); };
-
-  // —— 会话 ——
-  items.push({
-    label: "新建会话", tag: "会话", group: "命令", primary: true,
-    kwd: "new session chat 新建会话 开聊天",
-    // 与 #btn-new 的处理一致：整屏视图先回对话再新建
-    run: async () => { backToChatFirst(); await newSessionFromHighlight(); },
-  });
-
-  // —— 协作模式（本条消息生效的一次性开关；同输入区协作菜单四选一） ——
-  items.push({
-    label: "协作：圆桌", tag: "协作", group: "命令", primary: true,
-    hint: rtOn ? "当前" : "",
-    kwd: "roundtable 多模型 共同思考 协作",
-    run: () => { backToChatFirst(); setRtOn(true); },
-  });
-  items.push({
-    label: "协作：团队", tag: "协作", group: "命令", primary: true,
-    hint: teamOn ? "当前" : "",
-    kwd: "team 总管 队员 工单 分工 协作",
-    run: () => { backToChatFirst(); setTeamOn(true); },
-  });
-  items.push({
-    label: "协作：对抗", tag: "协作", group: "命令", primary: true,
-    hint: advOn ? "当前" : "",
-    kwd: "adversarial 审查 找问题 终审 协作",
-    run: () => { backToChatFirst(); setAdvOn(true); },
-  });
-  items.push({
-    label: "协作：不用协作", tag: "协作", group: "命令", primary: true,
-    hint: (!rtOn && !teamOn && !advOn) ? "当前" : "",
-    kwd: "off 普通对话 单模型 关闭协作",
-    run: () => { backToChatFirst(); setRtOn(false, true); setTeamOn(false, true); setAdvOn(false, true); },
-  });
-
-  // —— 页面与视图（右面板页签 / 工厂；与侧栏导航同一批入口） ——
-  items.push({
-    label: "工厂看板", tag: "页面", group: "命令", primary: true,
-    kwd: "factory 自动化 观战 派工 产线",
-    run: () => openFactoryPage(), // 设置 / 对话任一处都能直接进（openFactoryPage 自理）
-  });
-  [
-    ["todo", "任务", "todo 子代理 步骤 事项"],
-    ["agenda", "日程", "agenda 提醒 日历"],
-    ["auto", "自动化", "cron 定时 编排 无人值守"],
-    ["memory", "项目记忆 · 约定", "agents.md 约定 项目记忆"],
-    ["map", "项目记忆 · 演化地图", "记忆地图 memmap 图谱 时间线 演化"],
-    ["ext", "MCP / Skills", "mcp skills 技能 工具 管理"],
-  ].forEach(([id, label, kwd]) => {
-    items.push({
-      label, tag: "页面", group: "命令", primary: true, kwd,
-      run: () => { backToChatFirst(); openRightTab(id); },
-    });
-  });
-  items.push({
-    label: "接力工作台", tag: "页面", group: "命令", primary: true,
-    kwd: "relay 主屏 副屏 交棒 工作台",
-    run: () => openRelayWorkbench(), // 自带回对话与右面板处理（openRelayWorkbench）
-  });
-
-  // —— 导出诊断包（与 设置  关于「导出诊断包」按钮同一个 WS 方法） ——
-  items.push({
-    label: "导出诊断包", tag: "关于", group: "命令", primary: true,
-    kwd: "diagnostics 日志 反馈 打包 排障",
-    run: async () => {
-      addNotice("正在生成诊断包…");
-      try {
-        const r = await request("app.export_diagnostics");
-        addNotice(`已生成诊断包（${(r.size / 1024).toFixed(0)} KB）并打开所在文件夹`);
-      } catch (e) {
-        addNotice("✗ 生成诊断包失败：" + e.message);
-      }
-    },
-  });
-
-  // —— 设置各页：清单直接读设置导航（#settings-nav li[data-target]），
-  //    页面名与顺序跟侧栏永远一致，新增页零维护 ——
-  document.querySelectorAll("#settings-nav li[data-target]").forEach((li) => {
-    items.push({
-      label: "设置  " + li.textContent.trim(), tag: "设置", group: "命令", primary: true,
-      kwd: "settings 配置 选项",
-      run: () => openSettings(li.dataset.target),
-    });
-  });
-
-  // —— 六套主题 + 跟随系统：名单取上方 THEMES（改主题列表只改那一处） ——
-  Object.keys(THEMES).forEach((id) => {
-    items.push({
-      label: "主题：" + THEMES[id].name, tag: "主题", group: "主题",
-      hint: themePref === id ? "当前" : "",
-      kwd: "theme 主题 " + (THEMES[id].dark ? "深色 暗色" : "浅色 亮色") + " " + id,
-      run: () => applyThemeMode(id),
-    });
-  });
-  items.push({
-    label: "主题：跟随系统", tag: "主题", group: "主题",
-    hint: themePref === "auto" ? "当前" : "",
-    kwd: "theme auto 系统 深浅 自动",
-    run: () => applyThemeMode("auto"),
-  });
-
-  // —— 设置各卡片：复用设置内搜索的卡片索引（标题 + 所属页名可搜），
-  //    执行动作与搜索结果的跳转一致：开页 → 滚到卡 → 闪烁提示 ——
-  settingsCardIndex().forEach((it) => {
-    items.push({
-      label: it.title, hint: it.pageName, tag: "设置卡", group: "设置",
-      kwd: "设置 卡片 " + it.pageName,
-      run: () => {
-        if (settingsOpen) showSettingsPage(it.pageId);
-        else openSettings(it.pageId);
-        // 等页面切换渲染完再滚（同设置内搜索的时序）
-        setTimeout(() => {
-          it.card.scrollIntoView({ block: "center", behavior: smoothBehavior() });
-          it.card.classList.remove("ssr-flash");
-          void it.card.offsetWidth; // 强制回流以重启动画
-          it.card.classList.add("ssr-flash");
-          setTimeout(() => it.card.classList.remove("ssr-flash"), 1600);
-        }, 60);
-      },
-    });
-  });
-  return items;
-}
-
-// ---------- 动作清单：最近会话（异步） ----------
-async function paletteSessionItems() {
-  // 本机优先跨项目（同分组侧栏的 session.list all_projects 口径）；远程端被
-  // 门控拒绝时退回当前项目清单，面板在两端都可用
-  let data = await request("session.list", { all_projects: 1 }).catch(() => null);
-  if (!data) data = await request("session.list").catch(() => null);
-  if (!data) return [];
-  const projs = ((await request("project.list").catch(() => null)) || {}).projects || [];
-  const curPid = bootSnap && bootSnap.project_id != null ? String(bootSnap.project_id) : null;
-  const seen = new Set();
-  const rows = [...(data.sessions || []), ...(data.quick_sessions || [])]
-    .filter((s) => {
-      if (!s || !s.id || seen.has(s.id) || s.archived) return false;
-      seen.add(s.id);
-      return true;
-    })
-    .sort((a, b) => (b.updated_at || 0) - (a.updated_at || 0))
-    .slice(0, 40);
-  return rows.map((s) => {
-    const proj = projs.find((p) => String(p.id) === String(s.project_id));
-    const cross = s.project_id != null &&
-      (curPid == null || String(s.project_id) !== curPid);
-    return {
-      label: s.title || "(未命名会话)",
-      hint: cross && proj && proj.name ? proj.name : "",
-      tag: "会话", group: "最近会话",
-      kwd: "会话 对话 session " + (proj && proj.name ? proj.name : ""),
-      run: () => paletteOpenSession(s),
-    };
-  });
-}
-
-// 打开最近会话：跨项目的先切工作项目再开（同侧栏搜索跨项目命中的既有路径）
-async function paletteOpenSession(s) {
-  const curPid = bootSnap && bootSnap.project_id != null ? String(bootSnap.project_id) : null;
-  if (s.project_id != null && (curPid == null || String(s.project_id) !== curPid)) {
-    const projs = ((await request("project.list").catch(() => null)) || {}).projects || [];
-    const tp = projs.find((p) => String(p.id) === String(s.project_id));
-    if (!tp || !tp.root_path) {
-      addNotice("这个会话所在项目已不可用");
-      return;
-    }
-    try {
-      await request("project.switch", { path: tp.root_path });
-      await applyWorkspaceData(await fetchWorkspaceData());
-    } catch (e) {
-      addNotice("切换到该项目失败：" + e.message);
-      return;
-    }
-  }
-  if (pageViewOpen()) backToChat();
-  openTabForSession(s.id, s.title);
-  refreshSessions();
-}
-
-// ---------- 过滤与渲染 ----------
-function paletteRefilter() {
-  const q = paletteInputEl.value.trim().toLowerCase();
-  if (!q) {
-    const cmds = paletteItems.filter((it) => it.primary);
-    const sess = paletteItems.filter((it) => it.group === "最近会话");
-    paletteShown = cmds.slice(0, PALETTE_DEFAULT_CMDS).concat(sess.slice(0, PALETTE_DEFAULT_SESS));
-    return;
-  }
-  paletteShown = paletteItems.filter((it) =>
-    it.label.toLowerCase().includes(q) ||
-    (it.hint || "").toLowerCase().includes(q) ||
-    (it.kwd || "").toLowerCase().includes(q)
-  ).slice(0, PALETTE_FILTER_CAP);
-}
-
-function palettePaint() {
-  paletteRefilter();
-  paletteListEl.innerHTML = "";
-  if (!paletteShown.length) {
-    const d = document.createElement("div");
-    d.className = "palette-empty";
-    d.textContent = "没有匹配的命令或会话";
-    paletteListEl.appendChild(d);
-    return;
-  }
-  let lastGroup = null;
-  paletteShown.forEach((it, i) => {
-    if (it.group !== lastGroup) {
-      const h = document.createElement("div");
-      h.className = "palette-group";
-      h.textContent = it.group;
-      paletteListEl.appendChild(h);
-      lastGroup = it.group;
-    }
-    const b = document.createElement("button");
-    b.type = "button";
-    b.className = "palette-item" + (i === paletteSel ? " active" : "");
-    b.setAttribute("role", "option");
-    b.setAttribute("aria-selected", i === paletteSel ? "true" : "false");
-    b.innerHTML =
-      `<span class="pi-label">${escapeHtml(it.label)}</span>` +
-      (it.hint ? `<span class="pi-hint">${escapeHtml(it.hint)}</span>` : "") +
-      (it.tag ? `<span class="pi-tag">${escapeHtml(it.tag)}</span>` : "");
-    // mousedown 不转移焦点：点击执行后搜索框仍是落点，键盘操作不断线
-    b.addEventListener("mousedown", (e) => e.preventDefault());
-    b.onclick = () => paletteRunIndex(i);
-    b.onmousemove = () => { if (paletteSel !== i) { paletteSel = i; palettePaintSel(); } };
-    paletteListEl.appendChild(b);
-  });
-}
-
-// 只翻高亮不重建 DOM：hover / 键盘移动都走这里，列表大也不闪
-function palettePaintSel() {
-  const rows = paletteListEl.querySelectorAll(".palette-item");
-  rows.forEach((el, i) => {
-    el.classList.toggle("active", i === paletteSel);
-    el.setAttribute("aria-selected", i === paletteSel ? "true" : "false");
-  });
-  const cur = rows[paletteSel];
-  if (cur) cur.scrollIntoView({ block: "nearest" });
-}
-
-function paletteRunIndex(i) {
-  const it = paletteShown[i];
-  if (!it) return;
-  closePalette();
-  let r;
-  try {
-    r = it.run();
-  } catch (e) {
-    addNotice("执行失败：" + e.message);
-    return;
-  }
-  if (r && typeof r.catch === "function") {
-    r.catch((e) => addNotice("执行失败：" + e.message));
-  }
-}
-
-// ---------- 搜索框键盘：↑↓ 选择、Enter 执行（Esc 在上面的捕获监听里统一关） ----------
-if (paletteInputEl) {
-  paletteInputEl.addEventListener("input", () => {
-    paletteSel = 0;
-    palettePaint();
-  });
-  paletteInputEl.addEventListener("keydown", (e) => {
-    // 中文输入法组词中的 Enter / 方向键是候选操作，不是面板操作
-    if (e.isComposing || e.keyCode === 229) return;
-    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-      e.preventDefault();
-      e.stopPropagation();
-      if (!paletteShown.length) return;
-      const dir = e.key === "ArrowDown" ? 1 : -1;
-      paletteSel = (paletteSel + dir + paletteShown.length) % paletteShown.length;
-      palettePaintSel();
-      return;
-    }
-    if (e.key === "Enter") {
-      e.preventDefault();
-      e.stopPropagation();
-      paletteRunIndex(paletteSel);
-    }
-  });
-}

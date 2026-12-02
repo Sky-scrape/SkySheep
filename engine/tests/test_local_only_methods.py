@@ -60,7 +60,7 @@ MUST_BE_LOCAL = (
     "browser.save", "browser.clear",
     "subagent.save", "default_model.set", "aux.model.set",
     # 本机体验/信息面（审查 P1-3 收口）
-    "app.notify", "fs.open", "term.close", "memory.get", "model.switch",
+    "app.notify", "fs.open", "docs.build_index", "term.close", "memory.get", "model.switch",
     # dispatch 门禁补齐（P28）：写/执行面收口
     "app.open_path",  # 远程触发桌面机弹资源管理器（与 open_external 不代开对齐，审查 L06）
     "app.apply_theme",  # 远端不该改桌面壳标题栏主题（本机体验面，app.notify 同族）

@@ -1015,7 +1015,12 @@
     // 而下面的 select 总是重建为默认项——只重置 offset 会让列表按上次筛选
     // 查询、界面却显示「全部」，是最容易让人误判历史的一条。
     initial = initial || {};
-    S.runsFilter = { status: initial.status || "", project_id: 0, offset: 0, view: initial.view || "all" };
+    S.runsFilter = {
+      status: initial.status || "",
+      project_id: Number(initial.project_id) || 0,
+      offset: 0,
+      view: initial.view || "all",
+    };
     var st = activeState();
     var projects = (st && st.projects) || [];
     var projOpts = ['<option value="0">全部厂区</option>'].concat(projects.map(function (p) {
@@ -1052,6 +1057,7 @@
       };
     }
     if (projSel) {
+      projSel.value = String(S.runsFilter.project_id || 0);
       projSel.onchange = function () {
         S.runsFilter.project_id = Number(projSel.value) || 0;
         S.runsFilter.offset = 0;

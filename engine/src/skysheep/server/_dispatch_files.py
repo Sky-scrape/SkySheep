@@ -130,6 +130,21 @@ async def _h_fs_open(backend: ServerBackend, params: dict, emit, local: bool) ->
     return await backend.open_workspace_file(str(params.get("path", "")))
 
 
+async def _h_docs_index_summary(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    """获取当前项目本地文档索引概况（文件面板只读展示）。"""
+    return await backend.docs_index_summary()
+
+
+async def _h_docs_build_index(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    """为当前工作目录文档建立或更新本地检索索引（写 .skysheep/doc-index.sqlite3）。"""
+    return await backend.docs_build_index(params or {})
+
+
+async def _h_docs_search_index(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    """在当前项目本地文档索引中按问题检索带页码的段落。"""
+    return await backend.docs_search_index(params or {})
+
+
 async def _h_snippets_list(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
     # builtin 随响应下发：用户把指令删光时，前端 / 菜单用它兜底；
     # initials 供 ~ 菜单按拼音首字母过滤（后端算好，前端不引拼音库）
@@ -253,6 +268,9 @@ METHODS: dict[str, _WsMethod] = {
     "fs.write": _WsMethod(_h_fs_write),
     "fs.files": _WsMethod(_h_fs_files),
     "fs.open": _WsMethod(_h_fs_open, local_only=True),
+    "docs.index_summary": _WsMethod(_h_docs_index_summary),
+    "docs.build_index": _WsMethod(_h_docs_build_index, local_only=True),
+    "docs.search_index": _WsMethod(_h_docs_search_index),
     "snippets.list": _WsMethod(_h_snippets_list),
     "snippets.add": _WsMethod(_h_snippets_add),
     "snippets.update": _WsMethod(_h_snippets_update),

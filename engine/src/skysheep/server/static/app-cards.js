@@ -1619,6 +1619,7 @@ function tcTaskTransition(card, task, next, btn) {
     yes.onclick = submit;
     no.onclick = () => box.remove();
     input.addEventListener("keydown", (ev) => {
+      if (ev.isComposing || ev.keyCode === 229) return;
       if (ev.key === "Enter") submit();
       if (ev.key === "Escape") box.remove();
       ev.stopPropagation();

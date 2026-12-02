@@ -2,8 +2,8 @@
 
 > 本文件由 engine/tools/gen_ws_reference.py 自动生成，改协议后重跑 `uv run python tools/gen_ws_reference.py`，勿手改。
 
-- 生成时间：2026-11-27 00:11:38
-- 方法总数：347（本机专属 local_only 190 个）
+- 生成时间：2026-12-02 00:09:13
+- 方法总数：350（本机专属 local_only 191 个）
 - 说明：dispatch handler 的 docstring 首行；无 docstring 记「—」。
 - local_only：是 = 远程客户端（局域网 / Tailscale 持令牌）不可调用，仅桌面端本机可执行。
 
@@ -115,6 +115,9 @@
 | fs.write |  | — |
 | fs.files |  | — |
 | fs.open | 是 | — |
+| docs.index_summary |  | 获取当前项目本地文档索引概况（文件面板只读展示）。 |
+| docs.build_index | 是 | 为当前工作目录文档建立或更新本地检索索引（写 .skysheep/doc-index.sqlite3）。 |
+| docs.search_index |  | 在当前项目本地文档索引中按问题检索带页码的段落。 |
 | snippets.list |  | — |
 | snippets.add |  | — |
 | snippets.update |  | — |

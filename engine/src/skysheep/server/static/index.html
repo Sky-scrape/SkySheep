@@ -104,6 +104,7 @@
         <button class="nav-item" data-act="memory" title="项目记忆：AGENTS.md 项目约定（每轮生效）与项目演化记忆地图（时间线 / 图谱）">项目记忆</button>
         <button class="nav-item" data-act="ext" title="技能包与 MCP 服务管理">MCP / Skills</button>
       </nav>
+      <button id="btn-workbench-mode" class="sb-wb-btn" type="button" title="切换工作台模式：日常简洁仅保留高频入口；完整模式显示工厂看板、接力与高阶扩展">展开完整工作台</button>
 
       <!-- 分组视图（sidebar_view=grouped）下这一区整体隐藏：项目变成会话列表里的文件夹头 -->
       <div class="section" id="project-section">
@@ -238,6 +239,9 @@
     </button>
     <button id="rail-search" class="rail-btn" title="搜索会话：展开侧栏并聚焦搜索框">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.8-3.8"/></svg>
+    </button>
+    <button id="rail-workbench" class="rail-btn" title="切换简洁 / 完整工作台" aria-label="切换工作台模式">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="4.5" width="7" height="7" rx="1.2"/><rect x="13.5" y="4.5" width="7" height="7" rx="1.2"/><rect x="3.5" y="14.5" width="7" height="6" rx="1.2"/><path d="M13.5 17.5h7"/></svg>
     </button>
     <div class="rail-sep" aria-hidden="true"></div>
     <div id="rail-sessions" class="rail-sessions" aria-label="最近会话"></div>
@@ -485,6 +489,20 @@
               <button id="files-new" class="rp-mini" title="在工作目录里新建一个文本文件">＋ 新建</button>
               <button id="files-refresh" class="rp-mini">刷新</button>
             </div>
+            <div id="files-docindex-card" class="files-docindex-card">
+              <div class="files-docindex-head">
+                <span class="files-docindex-title">📚 项目文档库问答</span>
+                <span class="spacer"></span>
+                <button id="files-docindex-build" class="rp-mini" type="button" title="为当前工作目录的 PDF / Word / Excel / PPT / Markdown 建立本地检索引擎（写入 .skysheep/doc-index.sqlite3）">一键建库</button>
+              </div>
+              <div id="files-docindex-status" class="dim small files-docindex-status">正在检查索引…</div>
+              <div id="files-docindex-qrow" class="files-docindex-qrow">
+                <input id="files-docindex-query" class="files-docindex-query" type="text" placeholder="输入关键词或问题检索文档库…">
+                <button id="files-docindex-search" class="rp-mini" type="button">搜库</button>
+                <button id="files-docindex-ask" class="rp-mini primary" type="button" title="带着这个问题让 Agent 用文档库按页码作答">问 Agent</button>
+              </div>
+              <div id="files-docindex-hits" class="files-docindex-hits hidden"></div>
+            </div>
             <div id="files-tree" class="files-tree"></div>
             <div id="files-resizer" class="ui-resizer ui-resizer-h hidden" title="拖动调整预览区高度；双击恢复默认"></div>
             <div id="files-preview" class="files-preview hidden">
@@ -636,8 +654,9 @@
 
             <div class="rp-seg-view" id="rp-view-cron">
               <div class="rp-toolbar">
-                <span class="dim small">到点让 Agent 自己干活，无人值守。</span>
+                <span class="dim small">到点或文件夹来新文件时自动干活，无人值守。</span>
                 <span class="spacer"></span>
+                <button id="btn-cron-watch-add" class="rp-mini" title="指定一个文件夹，来了新文件或改动时自动整理、汇总或建档（无需写 Cron）">📂 监听文件夹</button>
                 <button id="btn-cron-add" class="rp-mini" title="新增定时任务">＋ 新增</button>
               </div>
               <ul id="cron-list" class="list cron-list rp-page-list"></ul>
@@ -1956,6 +1975,21 @@
               <span class="theme-current-go">更改主题 ›</span>
             </button>
           </section>
+          <section class="settings-card" id="workbench-mode-card">
+            <div class="card-head">
+              <h3>工作台视图</h3>
+              <span class="dim small">渐进式显示入口</span>
+            </div>
+            <p class="settings-hint">
+              <b>日常简洁</b>只保留对话、任务、日程、协作、自动化、项目记忆与技能服务；
+              需要<b>工厂看板</b>、<b>接力</b>、<b>Mods 扩展</b>与<b>操作回放（宏）</b>时切到<b>完整工作台</b>即可。
+            </p>
+            <div class="seg-row" id="workbench-mode-seg" role="group" aria-label="工作台视图">
+              <button type="button" data-wb="compact" class="active">日常简洁</button>
+              <button type="button" data-wb="full">完整工作台</button>
+            </div>
+            <p class="dim small" id="workbench-mode-hint">当前：日常简洁（已收敛工厂、接力、Mods 与宏回放）</p>
+          </section>
           <section class="settings-card">
             <h3>Windows 系统通知</h3>
             <p class="settings-hint">
@@ -2962,5 +2996,12 @@
 <script src="/static/app-tools.js"></script>
 <!-- 电脑控制操作回放（P13）：宏清单 / 录制 / 二次确认重放 / 停止 -->
 <script src="/static/app-macros.js"></script>
+<!-- 以下模块按域拆自 app.js，普通 script 零构建，按此序在 app.js 之后加载 -->
+<script src="/static/app-usage.js"></script>
+<script src="/static/app-remote-channels.js"></script>
+<script src="/static/app-voice.js"></script>
+<script src="/static/app-runs.js"></script>
+<script src="/static/app-palette.js"></script>
+<script src="/static/app-onboarding.js"></script>
 </body>
 </html>

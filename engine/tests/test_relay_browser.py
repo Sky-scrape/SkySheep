@@ -14,6 +14,14 @@ from skysheep.messages import TextBlock  # noqa: E402
 pytestmark = [pytest.mark.e2e, pytest.mark.slow]
 
 
+async def _ensure_full_workbench(page):
+    """接力属于完整工作台入口：默认日常简洁态下先点开切换钮展开，再测接力交互。"""
+    mode = await page.evaluate("document.documentElement.getAttribute('data-workbench') || 'compact'")
+    if mode == "compact":
+        await page.click("#btn-workbench-mode")
+        await expect(page.locator('.nav-item[data-act="relay"]')).to_be_visible()
+
+
 async def test_relay_opens_peer_pane_and_runs_alternating(home):
     """点左侧「接力」：右侧看板 + 副屏分栏；两屏按轮交替执行。
 
@@ -37,6 +45,7 @@ async def test_relay_opens_peer_pane_and_runs_alternating(home):
             await rename.fill("主屏甲")
             await rename.press("Enter")
 
+            await _ensure_full_workbench(page)
             await page.click('.nav-item[data-act="relay"]')
             await expect(page.locator("#rp-page-relay")).to_be_visible()
             # 副屏会话自动打开在分栏里，标题 = 主屏名 · 副屏
@@ -97,6 +106,7 @@ async def test_relay_nav_keeps_chat_and_panel(home):
     async with live_server(home, [[TextBlock(text="好")]]) as base:
         async with browser_page(base) as page:
             await _open_main_view(page)
+            await _ensure_full_workbench(page)
             await page.click('.nav-item[data-act="relay"]')
             await expect(page.locator("#view-chat")).to_be_visible()
             await expect(page.locator("#rp-page-relay")).to_be_visible()
@@ -118,6 +128,7 @@ async def test_peer_pane_notices_stay_in_peer(home):
             await page.fill("#input", "你好")
             await page.keyboard.press("Enter")
             await expect(page.locator("#input")).to_have_value("", timeout=10000)
+            await _ensure_full_workbench(page)
             await page.click('.nav-item[data-act="relay"]')
             await expect(page.locator("#split-pane .split-model")).to_be_visible(timeout=10000)
             await page.click('#split-pane .cp-icon[data-role="accept"]')

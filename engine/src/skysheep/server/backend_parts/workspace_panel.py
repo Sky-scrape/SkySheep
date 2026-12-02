@@ -26,6 +26,7 @@ import os
 import re
 from pathlib import Path
 
+from ... import docindex
 from ...config import skysheep_home
 from ...obs import warning as obs_warning
 from ...security import leases
@@ -85,6 +86,28 @@ BUILTIN_SNIPPETS = [
         "content": (
             "请把下面的工作内容整理成简洁的中文周报："
             "本周完成 / 进行中 / 风险与问题 / 下周计划。\n\n{{clipboard}}"
+        ),
+    },
+    {
+        "name": "整理文件夹（先出方案）",
+        "content": (
+            "请只用只读工具扫描当前工作目录的文件类型、体积分布与疑似重复/临时文件，"
+            "给出一份中文分类归档与重命名整理方案，确认前不要改动或删除任何文件。"
+        ),
+    },
+    {
+        "name": "批量汇总文件夹文档",
+        "content": (
+            "请读取当前项目文件夹（或 {{文件夹路径|.}}）里的 PDF / Word / Excel 文档，"
+            "统一抽取关键字段与核心结论，先在对话里输出一张中文对照汇总表；确认后再导出文件。"
+        ),
+    },
+    {
+        "name": "项目文档库带页码问答",
+        "content": (
+            "请先用 index_documents 为当前项目里的文档建立或更新本地索引，"
+            "再用 search_documents 检索「{{要查询的问题|主要结构、关键数值与注意事项}}」，"
+            "给出带文件名和页码的精确回答。"
         ),
     },
 ]
@@ -525,3 +548,53 @@ class WorkspacePanelMixin:
             existing.add((name, content))
             added += 1
         return {"added": added, "skipped": skipped}
+
+    # ---- 项目文档库索引（docindex：右侧文件面板直接建库与按问题溯源预览） ----
+
+    async def docs_index_summary(self) -> dict:
+        """返回当前项目本地文档索引概况；无工作目录时返回 has_project=False。"""
+        exts = list(docindex.DOC_SUFFIXES)
+        if self.working_dir is None:
+            return {"has_project": False, "docs": 0, "chunks": 0, "vec_model": "", "exts": exts}
+        summary = await asyncio.to_thread(docindex.index_summary, self.working_dir)
+        return {"has_project": True, **summary, "exts": exts}
+
+    async def docs_build_index(self, params: dict) -> dict:
+        """为当前工作目录（或指定子路径）文档增量建立/更新本地检索索引。"""
+        raw_path = str((params or {}).get("path", ".") or ".").strip() or "."
+        target = self._workspace_path(raw_path)
+        if not target.exists():
+            raise RuntimeError(f"找不到路径：{raw_path}")
+        force = bool((params or {}).get("force", False))
+        try:
+            stats = await asyncio.to_thread(
+                docindex.index_paths, self.working_dir, target, force=force
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
+        summary = await asyncio.to_thread(docindex.index_summary, self.working_dir)
+        return {"has_project": True, **stats, **summary, "exts": list(docindex.DOC_SUFFIXES)}
+
+    async def docs_search_index(self, params: dict) -> dict:
+        """在当前项目的本地文档索引中检索相关段落（仅读本机索引）。"""
+        if self.working_dir is None:
+            raise RuntimeError(
+                "当前没有项目，文档库检索不可用——先在侧栏「项目」区点 ＋ 添加项目并选择一个文件夹。"
+            )
+        query = str((params or {}).get("query", "") or "").strip()
+        if not query:
+            raise RuntimeError("检索关键词不能为空")
+        raw_path = str((params or {}).get("path", "") or "").strip()
+        target = self._workspace_path(raw_path) if raw_path else None
+        raw_k = (params or {}).get("top_k", 6)
+        try:
+            top_k = max(1, min(20, int(raw_k)))
+        except (TypeError, ValueError):
+            top_k = 6
+        try:
+            res = await asyncio.to_thread(
+                docindex.search, self.working_dir, target, query, top_k
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from None
+        return {"has_project": True, **res}

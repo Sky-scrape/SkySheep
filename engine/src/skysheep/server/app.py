@@ -296,6 +296,12 @@ def _no_store_static(app) -> None:
         "/static/app-factory-draw.js",
         "/static/app-tools.js",
         "/static/app-macros.js",
+        "/static/app-usage.js",
+        "/static/app-remote-channels.js",
+        "/static/app-voice.js",
+        "/static/app-runs.js",
+        "/static/app-palette.js",
+        "/static/app-onboarding.js",
         "/static/app.css",
         # PWA 两个入口文件同属「手写、无指纹、改版要立即可见」：sw.js 不禁缓存
         # 的话，浏览器按启发式缓存旧副本，前端改版后 PWA 用户迟迟拿不到新 SW
@@ -437,6 +443,15 @@ def _first_paint_attrs(prefs: dict) -> str:
             style.append(f"{css}:{val}px")
     if style:
         parts.append('style="' + ";".join(style) + '"')
+    wb = prefs.get("workbench_mode")
+    if wb not in ("compact", "full"):
+        # 升级兼容：旧用户已打开过接力工作台时保持完整视图，新用户默认简洁模式
+        old_tabs = prefs.get("right_tabs")
+        has_relay = prefs.get("right_active") == "relay" or (
+            isinstance(old_tabs, list) and "relay" in old_tabs
+        )
+        wb = "full" if has_relay else "compact"
+    parts.append(f'data-workbench="{wb}"')
     return " ".join(parts)
 
 

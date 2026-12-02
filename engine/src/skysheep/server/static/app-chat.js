@@ -49,6 +49,8 @@ function dropEmptyHint(log) {
   if (!log || !log.querySelector) return;
   const empty = log.querySelector(".rp-empty");
   if (empty) empty.remove();
+  const welcome = log.querySelector(".chat-welcome");
+  if (welcome) welcome.remove();
 }
 // 贴底跟随：用户上翻回看时暂停「新内容拽到底部」，滚回底部自动恢复。
 // 判断必须在「追加内容之前」的滚动位置上记账——scrollLog 都在节点追加/长高之后
@@ -256,6 +258,7 @@ function attachTabLog(tab) {
     });
     chatBox.appendChild(tab.logEl);
   }
+  if (typeof renderChatWelcome === "function") renderChatWelcome(tab);
   mainMinimap.bind(tab.logEl);
   updateJumpBottom(); // 浮标跟着当前可见的聊天流走
 }

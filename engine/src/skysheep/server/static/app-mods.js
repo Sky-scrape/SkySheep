@@ -308,8 +308,8 @@ async function showModDetail(modId) {
       <ul class="list mod-recent-list">${recent.length ? recent.slice().reverse().map((r) => {
         const pair = MOD_STATUS_META[r.status] || [r.status || "?", ""];
         const when = new Date((r.time || 0) * 1000).toLocaleTimeString();
-        return `<li><span class="chip ${pair[1]}">${pair[0]}</span>` +
-          `<span class="dim small">${escapeHtml(MOD_HOOK_LABELS[r.hook] || r.hook || "")}  ${when}  ${Number(r.duration_ms) || 0}ms</span>` +
+        return `<li><span class="chip ${escapeHtml(pair[1])}">${escapeHtml(pair[0])}</span>` +
+          `<span class="dim small">${escapeHtml(MOD_HOOK_LABELS[r.hook] || r.hook || "")}  ${escapeHtml(when)}  ${Number(r.duration_ms) || 0}ms</span>` +
           (r.output ? `<span class="mod-frag-text" title="${escapeHtml(r.output)}">${escapeHtml(r.output)}</span>` : "") + "</li>";
       }).join("") : '<li class="dim small">还没有执行记录。</li>'}</ul>`;
     showModal(`Mod  ${m.name || modId}`, box, async () => {}, "关闭");

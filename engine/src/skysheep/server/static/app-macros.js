@@ -100,7 +100,10 @@ function macroStartRecord() {
   if (ok) ok.onclick = submit;
   const cancel = document.getElementById("macro-name-cancel");
   if (cancel) cancel.onclick = () => { macroMsgSet(""); loadMacroCard(); };
-  if (input) input.onkeydown = (ev) => { if (ev.key === "Enter") submit(); };
+  if (input) input.onkeydown = (ev) => {
+    if (ev.isComposing || ev.keyCode === 229) return;
+    if (ev.key === "Enter") submit();
+  };
 }
 
 async function macroReplay(name) {

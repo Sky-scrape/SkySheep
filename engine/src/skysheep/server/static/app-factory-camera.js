@@ -434,6 +434,10 @@
     return false;
   }
 
+  function captureEl() {
+    return dom.stage || dom.canvas;
+  }
+
   // ---------- 指针与滚轮手势 ----------
   function onPointerDown(ev) {
     if (!dom.canvas || (ev.button != null && ev.button !== 0)) return;
@@ -456,8 +460,9 @@
     S.cam.tx = S.cam.x;
     S.cam.ty = S.cam.y;
     S.cam.tz = S.cam.zoom;
-    if (!labelEl && dom.canvas.setPointerCapture && ev.pointerId != null) {
-      try { dom.canvas.setPointerCapture(ev.pointerId); } catch (e) { /* 合成事件无活跃指针 */ }
+    var cap = captureEl();
+    if (cap && cap.setPointerCapture && ev.pointerId != null) {
+      try { cap.setPointerCapture(ev.pointerId); } catch (e) { /* 合成事件无活跃指针 */ }
     }
   }
 
@@ -476,8 +481,9 @@
           S.hover = null;
           hideHoverTip();
           if (dom.canvas.title) dom.canvas.title = "";
-          if (dom.canvas.setPointerCapture && pointerPress.id != null) {
-            try { dom.canvas.setPointerCapture(pointerPress.id); } catch (e) { /* 忽略 */ }
+          var cap = captureEl();
+          if (cap && cap.setPointerCapture && pointerPress.id != null) {
+            try { cap.setPointerCapture(pointerPress.id); } catch (e) { /* 忽略 */ }
           }
         }
         var rect = canvasRect();
@@ -519,19 +525,24 @@
     }
   }
 
+  function releasePressCapture() {
+    var cap = captureEl();
+    if (cap && cap.releasePointerCapture && pointerPress && pointerPress.id != null) {
+      try {
+        if (!cap.hasPointerCapture || cap.hasPointerCapture(pointerPress.id)) {
+          cap.releasePointerCapture(pointerPress.id);
+        }
+      } catch (e) { /* 忽略 */ }
+    }
+  }
+
   function onPointerUp(ev) {
     if (!dom.canvas || !pointerPress) return;
     if (ev.pointerId != null && pointerPress.id != null && ev.pointerId !== pointerPress.id) return;
     var moved = Math.max(pointerPress.moved,
       Math.abs(ev.clientX - pointerPress.x) + Math.abs(ev.clientY - pointerPress.y));
     var labelEl = pointerPress.labelEl;
-    if (dom.canvas.releasePointerCapture && pointerPress.id != null) {
-      try {
-        if (!dom.canvas.hasPointerCapture || dom.canvas.hasPointerCapture(pointerPress.id)) {
-          dom.canvas.releasePointerCapture(pointerPress.id);
-        }
-      } catch (e) { /* 忽略 */ }
-    }
+    releasePressCapture();
     pointerPress = null;
     if (dom.canvas.style) dom.canvas.style.cursor = "grab";
     if (moved > DRAG_THRESHOLD) {
@@ -600,13 +611,7 @@
 
   function cancelDrag() {
     if (!pointerPress) return;
-    if (dom.canvas && dom.canvas.releasePointerCapture && pointerPress.id != null) {
-      try {
-        if (!dom.canvas.hasPointerCapture || dom.canvas.hasPointerCapture(pointerPress.id)) {
-          dom.canvas.releasePointerCapture(pointerPress.id);
-        }
-      } catch (e) { /* 忽略 */ }
-    }
+    releasePressCapture();
     pointerPress = null;
     if (dom.canvas && dom.canvas.style) dom.canvas.style.cursor = "grab";
   }
@@ -663,28 +668,23 @@
   }
 
   function bindCameraEvents() {
+    var stageTarget = captureEl();
     if (dom.labels) {
-      // 从可点名牌上按住拖动时同样可平滑平移，只有未移动的轻点才触发名牌操作
-      dom.labels.addEventListener("pointerdown", function (ev) {
-        if (ev.target && ev.target.closest("[data-focus-pid], [data-open-hall], [data-open-line]")) {
-          onPointerDown(ev);
-        }
-      });
       dom.labels.addEventListener("click", function (ev) {
         if (nowMs() < suppressLabelClickUntil) return;
         var el = ev.target && ev.target.closest("[data-focus-pid], [data-open-hall], [data-open-line]");
         if (el) activateLabel(el);
       });
     }
-    if (dom.canvas) {
-      dom.canvas.addEventListener("pointerdown", onPointerDown);
-      dom.canvas.addEventListener("pointermove", onPointerMove);
-      dom.canvas.addEventListener("pointerup", onPointerUp);
-      dom.canvas.addEventListener("pointercancel", cancelDrag);
-      dom.canvas.addEventListener("lostpointercapture", cancelDrag);
-      dom.canvas.addEventListener("pointerleave", onPointerLeave);
-      dom.canvas.addEventListener("wheel", onWheel, { passive: false });
-      dom.canvas.addEventListener("dblclick", function () {
+    if (stageTarget) {
+      stageTarget.addEventListener("pointerdown", onPointerDown);
+      stageTarget.addEventListener("pointermove", onPointerMove);
+      stageTarget.addEventListener("pointerup", onPointerUp);
+      stageTarget.addEventListener("pointercancel", cancelDrag);
+      stageTarget.addEventListener("lostpointercapture", cancelDrag);
+      stageTarget.addEventListener("pointerleave", onPointerLeave);
+      stageTarget.addEventListener("wheel", onWheel, { passive: false });
+      stageTarget.addEventListener("dblclick", function () {
         if (S.focusPid || S.camMode === "custom") fitWorkCamera(true);
         else if (S.camMode === "work") fitCamera(true);
         else fitWorkCamera(true);

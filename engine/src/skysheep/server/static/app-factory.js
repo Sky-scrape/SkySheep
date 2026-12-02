@@ -1192,6 +1192,7 @@
         }, FILTER_DEBOUNCE_MS);
       });
       dom.search.addEventListener("keydown", function (ev) {
+        if (ev.isComposing || ev.keyCode === 229) return;
         // Esc 先清搜索框（并拦住冒泡，否则会顺手关掉整个工厂视图）
         if (ev.key === "Escape" && dom.search.value) {
           ev.stopPropagation();
@@ -2298,10 +2299,17 @@
       refreshProjectStats(true);
       refreshPanelStates();
       renderCounters();
-      if (S.viewMode === "board" && dom.board && !dom.board.contains(document.activeElement)) {
+      if (S.viewMode === "board" && dom.board && !_boardHasEditableFocus()) {
         renderBoard();
       }
     }
+  }
+
+  function _boardHasEditableFocus() {
+    var ae = document.activeElement;
+    if (!ae || !dom.board || !dom.board.contains(ae)) return false;
+    var tag = ae.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || !!ae.isContentEditable;
   }
 
   // ---------- 交互辅助（手势与热区已拆入 app-factory-camera.js） ----------

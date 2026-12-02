@@ -776,11 +776,14 @@ def test_run_center_names_stay_distinct():
     """
     sched = read_static("app-schedule.js")
     appjs = read_static("app.js")
+    runs_js = read_static("app-runs.js")
     assert "async function loadRunCenter()" in sched, "卡片版定义名不许改"
     assert 'request("automation.run_center_summary", {})' in sched
     assert "function loadRunCenter" not in appjs, (
         "app.js 不许再定义 loadRunCenter（会覆盖 app-schedule.js 的卡片版）——运行中心页请用 loadRunsPage")
-    assert "function loadRunsPage()" in appjs, "设置·运行中心页的加载函数名应为 loadRunsPage"
+    assert "function loadRunCenter" not in runs_js, (
+        "app-runs.js 不许定义 loadRunCenter（会覆盖 app-schedule.js 的卡片版）——运行中心页请用 loadRunsPage")
+    assert "function loadRunsPage()" in runs_js, "设置·运行中心页的加载函数名应为 loadRunsPage"
 
 
 # ---------- 长会话性能：搜索跳转 / 查找覆盖备注 / 设置搜索缓存（2026-10-11） ----------

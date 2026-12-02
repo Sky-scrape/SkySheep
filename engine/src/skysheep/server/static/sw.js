@@ -16,7 +16,7 @@
  */
 "use strict";
 
-const SW_VERSION = "skysheep-shell-v157";
+const SW_VERSION = "skysheep-shell-v159";
 const CACHE_NAME = "skysheep-shell-" + SW_VERSION;
 
 // 缓存白名单：手写静态壳 + vendor 第三方库，一个不多。全部是确定的文件路径，
@@ -42,6 +42,12 @@ const SHELL_URLS = [
   "/static/app-factory-draw.js",
   "/static/app-tools.js",
   "/static/app-macros.js",
+  "/static/app-usage.js",
+  "/static/app-remote-channels.js",
+  "/static/app-voice.js",
+  "/static/app-runs.js",
+  "/static/app-palette.js",
+  "/static/app-onboarding.js",
   "/static/app-advanced.js",
   "/static/app-relay.js",
   "/static/app-about.js",

@@ -2013,6 +2013,8 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         # 工厂偏好（记住用户常用入口：场景 vs 看板、作业区 vs 全景）
         "factory_view": ("scene", "board"),
         "factory_cam": ("work", "panorama"),
+        # 工作台界面模式：compact=日常简洁（默认收敛工厂/接力/Mods/宏等重入口），full=完整工作台
+        "workbench_mode": ("compact", "full"),
     }
 
     # ---- 快照 ----

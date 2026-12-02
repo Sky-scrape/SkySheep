@@ -818,7 +818,7 @@ function renderProviderDetail(name) {
   };
   // 回车 = 点 ＋：手动填模型的输入框不再只认鼠标
   q('input[data-f="manual_model"]').addEventListener("keydown", (e) => {
-    if (e.key === "Enter") q(".add-manual").click();
+    if (e.key === "Enter" && !(e.isComposing || e.keyCode === 229)) q(".add-manual").click();
   });
   // 收起 / 展开：检测列表可能上百行，收起给页面让地方（每次进详情默认展开）
   q("#avail-toggle").onclick = () => {

@@ -8,14 +8,15 @@ SkySheep 的 Python 引擎内核：Agent 循环、多协议模型接入、内置
 |---|---|
 | `skysheep.messages` | 跨 Provider 归一化的消息/内容块模型 |
 | `skysheep.events` | Agent 运行过程的统一事件流 |
-| `skysheep.core` | Agent 核心循环（流式、工具调用、权限交互协议），附任务耗时预估（`estimate.py`）与思考强度自动估档（`effort.py`）；检查点带字节限额，取消轮次会修复断裂的 tool_use 历史 |
-| `skysheep.core.team` | 团队多模型协作（一期用户总管 MVP + 二期 AI 总管闭环 + 三期模板与全量回放）：TeamChannel 频道 / TeamTask+TeamBoard 工单板 / TeamOrchestrator 编排循环——用户总管：每条消息即一道总管指令，队员唤醒执行、验收交付；AI 总管：指定模型任总管（独立 history、只挂内部团队工具）自动推进拆解→派工→收报→验收→交付，用户保留插话/接管/收队，「小会」复用 run_roundtable；防失控上限（全局轮次 / redo 超限强制裁定 / 停滞移交 / 预算越线强制交付）；安全零放松（执行型队员照走 PermissionGate）；三期沉淀：团队模板（`~/.skysheep/teams.json`，name 唯一键、同名覆盖）与频道消息全量落库（`message_sink` 逐条定稿落 `team_messages` 表、建队分配唯一 `team_id` 随快照进 meta，`team.log` 凭它回放） |
+| `skysheep.core` | Agent 核心循环（流式、工具调用、权限交互协议）、上下文压缩与原文 Spill、检查点、子代理（含 worktree 隔离）、Hooks、耗时预估（`estimate.py`）、思考强度估档（`effort.py`）、协作模板与共享运行时（`collab_templates.py` / `collab_common.py` / `member_runtime.py`）、自动化巡检/验收（`review.py` / `runs.py` / `run_ledger.py` / `watchspec.py`） |
+| `skysheep.core.team` | 团队多模型协作（一至四期均已落地：用户总管 / AI 总管闭环 / 团队模板 / `team_messages` 全量落库回放 / 常驻团队 `team_resident.py` / 定时团队 / 协作页签 / worktree 隔离 `TeamIsolatedGate`）：TeamChannel 频道 / TeamTask+TeamBoard 工单板 / TeamOrchestrator 编排循环；「小会」复用 `run_roundtable`，防失控上限与权限门零放松 |
 | `skysheep.core.adversarial` | 对抗：多模型对抗性审查（docs/对抗模式设计.md）——四角色流水线：发现者穷举问题（宁滥勿缺）→ 调查者逐条对抗验证（confirmed/refuted/partial）→ 建议者给修复方案 → 裁判（当前主模型）流式终审报告；不对称激励 + 阶段间上下文隔离让误报被流水线物理过滤；纯文本协作（不传工具表、不经权限门），单阶段失败隔离降级（调查失败标待定/建议失败留空/裁判失败拼兜底报告），取消保留已产出内容，角色可由同一模型承担 |
-| `skysheep.models` | 模型适配层：OpenAI 兼容 / Anthropic 原生 |
+| `skysheep.models` | 模型适配层：OpenAI 兼容 / Anthropic 原生 / 能力探测 |
+| `skysheep.integrations` | 与 Agent 循环解耦的外部服务薄客户端（`weather.py` 现实天气等） |
 | `skysheep.retrieval` / `skysheep.docindex` / `skysheep.sources` | BM25 与混合打分；项目内文档索引（分块 + 增量失效 + 关键词/向量混合检索）；轮内来源登记簿（`[来源 N]` → assistant 消息的 `sources` 字段） |
-| `skysheep.tools` | 内置工具（文件读写/移动删除、搜索、命令、文档与文档索引检索、图片、联网、电脑控制）+ Schema 导出；grep 按探测编码匹配（GB18030 也能搜到），`run_command` 子进程剥密钥类环境变量，画图与联网同一套 SSRF 防护（公网校验 + 连接固定 + 流式限长）|
-| `skysheep.security` | Permission Gate：工具分级、白名单、确认协议（决策值过白名单，认不出来按拒绝）。命令拼接检测按实际 shell 取（Windows 的 `cmd.exe` 单引号不是引号、`%VAR%` 会展开）；工作区信任 `refresh(touched=...)` 只延续用户本次操作涉及的来源 |
-| `skysheep.session` | SQLite 持久化：项目 / 会话 / 消息 / 白名单规则 / 演化摘要（`map_digests`，记忆地图用）/ 团队频道消息（`team_messages`，按 `team_id` 全量回放），含 `messages_fts` 全文索引（索引写失败会留痕并在下次启动查漏补齐）|
+| `skysheep.tools` | 内置工具（`tools/__init__.py` 的 `_TOOL_SPECS` 单一清单 + 装配点注入工具：文件读写/移动删除、搜索、命令、文档与文档索引检索、图片、联网、电脑与浏览器控制）+ Schema 导出；grep 按探测编码匹配（GB18030 也能搜到），`run_command` 子进程剥密钥类环境变量，画图与联网同一套 SSRF 防护（公网校验 + 连接固定 + 流式限长）|
+| `skysheep.security` | Permission Gate（`gate.py` / `decision.py` / `command_rules.py` / `preview.py` / `leases.py` / `egress.py` / `trust.py` / `sandbox_win.py`）：统一纯同步 `decide()`、工具分级、白名单、确认协议（决策值过白名单，认不出来按拒绝）；命令拼接检测按实际 shell 取（Windows 的 `cmd.exe` 单引号不是引号、`%VAR%` 会展开）；工作区信任 `refresh(touched=...)` 只延续用户本次操作涉及的来源 |
+| `skysheep.session` | SQLite 持久化（`store.py` 协调 + `_store_*.py` 按域拆分）：项目 / 会话 / 消息 / 白名单规则 / 演化摘要（`map_digests`）/ 团队频道消息（`team_messages`，按 `team_id` 全量回放）/ 接力 / 自动化账本，含 `messages_fts` 全文索引（索引写失败会留痕并在下次启动查漏补齐）|
 | `skysheep.obs` | 结构化日志：既有文本行格式不变，尾部追加 JSON，供按会话检索轮次/工具/权限耗时 |
 | `skysheep.textio` | 文本文件的编码（UTF-8 / GB18030 / BOM）与行尾符探测与安全写回；`write_text_atomic` / `write_bytes_atomic` 供引擎自有状态文件（config.toml、任务簿、mcp.json、ui.json、检查点）原子落盘 |
 | `skysheep.channels` | 聊天机器人渠道：飞书 / 微信遥控端（默认关闭，允许名单为空即拒绝一切；无人值守时写与执行自动拒绝，预授权写/执行类工具会显式告警）|
@@ -23,7 +24,7 @@ SkySheep 的 Python 引擎内核：Agent 循环、多协议模型接入、内置
 | `skysheep.skills` | SKILL.md 发现 / 开关 / 注入 / 安装 |
 | `skysheep.config` | `~/.skysheep/config.toml` 配置与 Provider 预设 |
 | `skysheep.cli` | 终端 REPL + `skysheep app` 桌面启动；渲染前剥终端控制序列 |
-| `skysheep.server` | 桌面端服务层：FastAPI + WebSocket 协议 + 静态前端（Host 守卫防 DNS rebinding，安全响应头防点击劫持）|
+| `skysheep.server` | 桌面端服务层：FastAPI + 表驱动 WS 分发（`_dispatch_<域>.py`）+ `backend_parts/` 按域拆分 Mixin + 零构建静态前端（`static/app.js` + `app-*.js` 模块；Host 守卫防 DNS rebinding，安全响应头防点击劫持）|
 | `skysheep.bgtasks` | `spawn_bg`：后台任务的强引用登记（asyncio 只持弱引用，不登记的任务可能被 GC 掉）|
 | `skysheep.windowstate` | 窗口几何记忆：退出时保存大小/位置/最大化状态，启动恢复（显示器配置变化自动回退默认居中） |
 | `skysheep.previewwindows` | 独立预览窗控制器：桌面壳注册窗口工厂，WS `preview.open_window` 经它开 WebView2 子窗口（浏览器模式 / 手机远端回退系统浏览器） |

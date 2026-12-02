@@ -54,8 +54,18 @@ async def test_relay_opens_peer_pane_and_runs_alternating(home):
             )
             await expect(page.locator("#relay-peer-chip")).to_contain_text("主屏甲 · 副屏")
             await expect(page.locator("#relay-run-start")).to_be_visible()
-            # 看板不再要求先读 JSON：总任务、两屏任务，外加 A4 的「下一轮附言」
-            assert await page.locator("#rp-page-relay textarea").count() == 4
+            # 看板不再要求先读 JSON：总任务、两屏任务、共同约束、主屏前置背景摘要
+            # 与 A4 的「下一轮附言」都是直接可编辑的输入区。按稳定 id 断言，
+            # 不锁数量——新增可选字段不该让这条行为测试变红。
+            for field in (
+                "#relay-goal",
+                "#relay-main-task",
+                "#relay-peer-task",
+                "#relay-shared-constraints",
+                "#relay-seed-context",
+                "#relay-next-note",
+            ):
+                await expect(page.locator(field)).to_be_editable()
 
             await page.fill("#relay-goal", "做一版发布方案并落地")
             await page.fill("#relay-main-task", "发布方案")

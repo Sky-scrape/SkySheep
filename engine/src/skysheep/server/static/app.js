@@ -4516,7 +4516,6 @@ async function applyWorkspaceData({ snap, sessions, projects, snippets }) {
     window.__phoneHintShown = true;
     pushNotice("📱 手机控制模式", "你正在遥控电脑上的 SkySheep——聊天、批准确认、查看任务都在这里完成");
   }
-  if (typeof refreshActiveChatWelcome === "function") refreshActiveChatWelcome();
 }
 
 async function boot() {
@@ -6856,7 +6855,6 @@ function paintHistorySlice(tab, messages, start, end) {
 // 长会话分批画时，用户很可能在分批期间往上翻了，这时不能把他拉回底部。
 function finishHistoryRender(tab, forceBottom) {
   attachHistoryOps(tab);
-  if (typeof renderChatWelcome === "function") renderChatWelcome(tab);
   // 滚动容器是 .chat-log（#chat 外层 overflow:hidden），滚 chatBox 从不生效——
   // 历史渲染完其实一直没滚到底
   if (forceBottom) tab.logEl.scrollTop = tab.logEl.scrollHeight;
@@ -8447,7 +8445,6 @@ function closeFactoryView() {
 
 function openFactoryPage() {
   if (factoryOpen) return;
-  if (workbenchMode === "compact") setWorkbenchMode("full", true);
   if (settingsOpen) {
     // 从设置页进工厂：把设置视图的收尾走一遍（但不调用 petSettle 之外的对话刷新）
     settingsOpen = false;
@@ -8484,14 +8481,12 @@ function backToChat() {
   btnSettings.textContent = "⚙ 设置";
   // 对话区重新可见：地面回来了，小羊按新地面归位（设置页期间位置一直冻结着）
   petSettle();
-  if (typeof refreshActiveChatWelcome === "function") refreshActiveChatWelcome();
 }
 btnSettings.onclick = () => (settingsOpen ? backToChat() : openSettings());
 document.getElementById("factory-close").onclick = () => closeFactoryPage();
 
 // ---------- 接力工作台：作为右侧面板标签与聊天并排显示 ----------
 function openRelayWorkbench() {
-  if (workbenchMode === "compact") setWorkbenchMode("full", true);
   if (pageViewOpen()) backToChat();
   if (!document.getElementById("rp-page-relay")) return openSettings("skills"); // 接力说明卡在技能与工具页
   openRightTab("relay");
@@ -8557,7 +8552,6 @@ function swapSettingsPage(next) {
 }
 
 function showSettingsPage(target) {
-  if (target === "mods" && workbenchMode === "compact") setWorkbenchMode("full", true);
   // 主题 / 代码外观是「界面与通知」的二级页：侧栏仍高亮该入口，
   // 避免看起来像掉出了设置
   const navTarget = (target === "theme" || target === "code") ? "ui" : target;
@@ -12165,12 +12159,6 @@ async function initUiPrefs() {
   usageScope = prefs.usage_scope === "project" ? "project" : "all";
   document.querySelectorAll("#usage-scope-tabs button").forEach((x) =>
     x.classList.toggle("active", x.dataset.scope === usageScope));
-  // 工作台模式（compact=日常简洁默认 | full=完整工作台；升级前已在用接力自动延续 full）
-  const initWb = prefs.workbench_mode === "full" || prefs.workbench_mode === "compact"
-    ? prefs.workbench_mode
-    : (prefs.right_active === "relay" || (Array.isArray(prefs.right_tabs) && prefs.right_tabs.includes("relay")))
-      ? "full" : "compact";
-  applyWorkbenchMode(initWb);
   // 工厂偏好（调度看板默认 vs 厂区场景、作业区 vs 全景、目录折叠）：落盘 ui.json
   window.__factoryPrefs = {
     view: prefs.factory_view === "scene" ? "scene" : "board",
@@ -12663,59 +12651,6 @@ let themeTimedFrom = "19:00";
 let themeTimedTo = "07:00";
 const HHMM_RE = /^([01]?\d|2[0-3]):[0-5]\d$/;
 
-// ---------- 工作台模式：日常简洁（默认收敛重入口）/ 完整工作台 ----------
-let workbenchMode = document.documentElement.getAttribute("data-workbench") === "full"
-  ? "full" : "compact";
-
-function applyWorkbenchMode(mode) {
-  workbenchMode = mode === "full" ? "full" : "compact";
-  document.documentElement.setAttribute("data-workbench", workbenchMode);
-  const sideBtn = document.getElementById("btn-workbench-mode");
-  if (sideBtn) {
-    sideBtn.textContent = workbenchMode === "compact"
-      ? "展开完整工作台（工厂 · 接力…）"
-      : "收起高阶入口（日常简洁）";
-  }
-  const railBtn = document.getElementById("rail-workbench");
-  if (railBtn) {
-    railBtn.classList.toggle("active", workbenchMode === "full");
-    railBtn.title = workbenchMode === "compact"
-      ? "工作台：日常简洁（点击展开工厂 · 接力）"
-      : "工作台：完整模式（点击切回日常简洁）";
-  }
-  const seg = document.getElementById("workbench-mode-seg");
-  if (seg) {
-    seg.querySelectorAll("button[data-wb]").forEach((b) =>
-      b.classList.toggle("active", b.dataset.wb === workbenchMode));
-  }
-  const hint = document.getElementById("workbench-mode-hint");
-  if (hint) {
-    hint.textContent = workbenchMode === "full"
-      ? "当前：完整工作台（已显示工厂看板、接力、Mods 扩展与操作回放）"
-      : "当前：日常简洁（已收敛工厂、接力、Mods 与宏回放）";
-  }
-}
-
-function setWorkbenchMode(mode, save = true) {
-  applyWorkbenchMode(mode);
-  if (save) saveUiPrefs({ workbench_mode: workbenchMode });
-}
-
-const wbSideBtn = document.getElementById("btn-workbench-mode");
-if (wbSideBtn) {
-  wbSideBtn.onclick = () => setWorkbenchMode(workbenchMode === "compact" ? "full" : "compact", true);
-}
-const wbRailBtn = document.getElementById("rail-workbench");
-if (wbRailBtn) {
-  wbRailBtn.onclick = () => setWorkbenchMode(workbenchMode === "compact" ? "full" : "compact", true);
-}
-const wbSeg = document.getElementById("workbench-mode-seg");
-if (wbSeg) {
-  wbSeg.querySelectorAll("button[data-wb]").forEach((b) => {
-    b.onclick = () => setWorkbenchMode(b.dataset.wb, true);
-  });
-}
-applyWorkbenchMode(workbenchMode);
 function timedInWindow() {
   const mins = (s, dft) => {
     if (!HHMM_RE.test(s || "")) return dft;

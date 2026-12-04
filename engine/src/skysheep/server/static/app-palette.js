@@ -139,15 +139,6 @@ function paletteBaseItems() {
     kwd: "relay 主屏 副屏 交棒 工作台",
     run: () => openRelayWorkbench(), // 自带回对话与右面板处理（openRelayWorkbench）
   });
-  if (typeof setWorkbenchMode === "function") {
-    const isFull = typeof workbenchMode !== "undefined" && workbenchMode === "full";
-    items.push({
-      label: isFull ? "工作台视图：切回日常简洁" : "工作台视图：展开完整工作台",
-      tag: "界面", group: "命令", primary: true,
-      kwd: "workbench 简洁 完整 工厂 接力 mods 折叠",
-      run: () => setWorkbenchMode(isFull ? "compact" : "full", true),
-    });
-  }
 
   // —— 导出诊断包（与 设置  关于「导出诊断包」按钮同一个 WS 方法） ——
   items.push({

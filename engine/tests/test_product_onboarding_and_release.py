@@ -1,4 +1,4 @@
-"""产品改进批的后端 / 首屏 / 文档库 / 工作台模式 / 发布产物回归测试。"""
+"""产品改进批的后端 / 文档库 / 发布产物回归测试。"""
 
 from __future__ import annotations
 
@@ -30,36 +30,6 @@ def _load_release_mod():
     sys.modules[spec.name] = mod
     spec.loader.exec_module(mod)
     return mod
-
-
-def test_workbench_mode_pref_and_ssr_first_paint(home):
-    """workbench_mode 偏好持久化 + GET / 首帧属性注入与旧用户接力兼容。"""
-    # 全新用户默认 compact，不写进 ui.json 时首帧也按 compact 渲染
-    app = server_app.create_app(
-        working_dir=home / "proj",
-        provider_name="fake",
-        provider_factory=lambda: FakeProvider([]),
-    )
-    with TestClient(app) as client:
-        html = client.get("/").text
-        assert 'data-workbench="compact"' in html
-
-        with client.websocket_connect("/ws") as ws:
-            ws.send_json({"id": "s1", "method": "ui.save", "params": {"prefs": {"workbench_mode": "full"}}})
-            res = recv_until(ws, "s1")
-            assert res["ok"] and res["result"]["prefs"]["workbench_mode"] == "full"
-
-            ws.send_json({"id": "s2", "method": "ui.save", "params": {"prefs": {"workbench_mode": "bogus"}}})
-            res2 = recv_until(ws, "s2")
-            assert "workbench_mode" not in res2["result"]["prefs"]
-
-        # 未显式设置 workbench_mode 但已使用过接力（right_tabs 含 relay）→ 兼容保持 full
-        with client.websocket_connect("/ws") as ws:
-            ws.send_json({"id": "s3", "method": "ui.save", "params": {"prefs": {"right_tabs": ["relay"]}}})
-            assert recv_until(ws, "s3")["ok"]
-
-        html_legacy = client.get("/").text
-        assert 'data-workbench="full"' in html_legacy
 
 
 def test_docs_index_ws_flow_and_remote_guard(home, monkeypatch):
@@ -110,81 +80,18 @@ def test_builtin_snippets_cover_everyday_scenes():
         assert expected in names
 
 
-def test_frontend_scripts_syntax_and_onboarding_vm():
-    """新增与改动的前端脚本全过 node --check，且 Day-0 引导卡能按状态渲染与清除。"""
+def test_frontend_scripts_syntax():
+    """新增与改动的前端脚本全过 node --check。"""
     node = shutil.which("node")
     if not node:
         pytest.skip("Node unavailable")
 
-    for name in ("app-onboarding.js", "app-chat.js", "app.js", "app-schedule.js", "app-palette.js", "sw.js"):
+    for name in ("app-docindex.js", "app-chat.js", "app.js", "app-schedule.js", "app-palette.js", "sw.js"):
         proc = subprocess.run(  # noqa: S603
             [node, "--check", str(STATIC_DIR / name)],
             capture_output=True, text=True, encoding="utf-8", timeout=20,
         )
         assert proc.returncode == 0, f"{name} 语法报错：\n{proc.stderr}"
-
-    src = (STATIC_DIR / "app-onboarding.js").read_text(encoding="utf-8")
-    vm_script = f"""
-const window = {{}};
-const escapeHtml = (s) => String(s || "").replace(/[&<>"]/g, (c) => (
-  {{"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}}[c]
-));
-let providerBroken = true;
-let bootSnap = {{ project_id: null, working_dir: "", project: "（未选择项目）" }};
-function makeLog() {{
-  const kids = [];
-  return {{
-    _kids: kids,
-    querySelector(sel) {{
-      if (sel === ".chat-welcome") return kids.find((k) => k.className === "chat-welcome") || null;
-      if (sel === ".msg") return kids.find((k) => k.className && k.className.includes("msg")) || null;
-      return null;
-    }},
-    appendChild(el) {{ el._parent = this; kids.push(el); }},
-  }};
-}}
-const document = {{
-  createElement(tag) {{
-    return {{
-      tag, className: "", id: "", _html: "", _attrs: {{}},
-      setAttribute(k, v) {{ this._attrs[k] = v; }},
-      set innerHTML(v) {{ this._html = v; }},
-      get innerHTML() {{ return this._html; }},
-      querySelector() {{ return null; }},
-      querySelectorAll() {{ return []; }},
-      remove() {{
-        if (!this._parent) return;
-        const i = this._parent._kids.indexOf(this);
-        if (i >= 0) this._parent._kids.splice(i, 1);
-      }},
-    }};
-  }},
-}};
-{src}
-const log1 = makeLog();
-const tab1 = {{ logEl: log1, running: false }};
-window.renderChatWelcome(tab1);
-const unconfiguredHtml = log1._kids[0].innerHTML;
-providerBroken = false;
-bootSnap = {{ project_id: 1, working_dir: "D:\\\\docs", project: "合同" }};
-window.renderChatWelcome(tab1);
-const readyHtml = log1._kids[log1._kids.length - 1].innerHTML;
-log1._kids.push({{ className: "msg user" }});
-window.renderChatWelcome({{ logEl: log1, running: false }});
-const afterMsgCount = log1._kids.filter((k) => k.className === "chat-welcome").length;
-console.log(JSON.stringify({{ unconfiguredHtml, readyHtml, afterMsgCount }}));
-"""
-    proc = subprocess.run(  # noqa: S603
-        [node, "-"],
-        input=vm_script, capture_output=True, text=True, encoding="utf-8", timeout=20,
-    )
-    assert proc.returncode == 0, proc.stderr
-    out = json.loads(proc.stdout.strip().splitlines()[-1])
-    assert "接入一个模型" in out["unconfiguredHtml"] and "DeepSeek" in out["unconfiguredHtml"]
-    assert "体检并归类当前文件夹" in out["readyHtml"]
-    assert "批量汇总 PDF / 文档成表" in out["readyHtml"]
-    assert "建项目文档库并按页码问答" in out["readyHtml"]
-    assert out["afterMsgCount"] == 0
 
 
 def test_release_portable_zip_and_scoop_manifest(monkeypatch, tmp_path):

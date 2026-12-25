@@ -4,16 +4,15 @@ from __future__ import annotations
 
 from ..config import ConfigError, ProviderConfig, resolve_api_key
 from ..network import NetworkConfig
-from .anthropic_provider import AnthropicProvider
 from .base import Provider
-from .fake import DEMO_DEFAULT_REPLY, DEMO_SCRIPT, FakeProvider
-from .openai_compat import OpenAICompatProvider
 
 
 def build_provider(
     name: str, cfg: ProviderConfig, network: NetworkConfig | None = None
 ) -> Provider:
     if cfg.kind == "fake":
+        from .fake import DEMO_DEFAULT_REPLY, DEMO_SCRIPT, FakeProvider
+
         # 首启向导的「演示模式」：脚本化回放，不访问任何网络服务，天然不需要
         # API Key——必须先于 Key 检查分支，否则没配 Key 的用户会被下面的
         # 「还没有配置 API Key」文案挡在演示模式外（fake 的 key 参数根本不会用）。
@@ -31,11 +30,15 @@ def build_provider(
             "打开 ⚙ 设置 · 模型服务，选一个服务粘贴 Key 即可"
         )
     if cfg.kind == "anthropic":
+        from .anthropic_provider import AnthropicProvider
+
         provider: Provider = AnthropicProvider(
             name=name, model=cfg.model, api_key=key, base_url=cfg.base_url, max_tokens=cfg.max_tokens,
             proxy=cfg.proxy, network=network,
         )
     else:
+        from .openai_compat import OpenAICompatProvider
+
         provider = OpenAICompatProvider(
             name=name, model=cfg.model, api_key=key, base_url=cfg.base_url,
             proxy=cfg.proxy, network=network,

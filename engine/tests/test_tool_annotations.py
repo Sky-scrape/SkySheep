@@ -18,6 +18,7 @@ from skysheep.tools.base import Safety, Tool
 from skysheep.tools.history import SearchHistoryTool
 from skysheep.tools.pipeline import PipelineWriteTool
 from skysheep.tools.schedule import ScheduleWriteTool
+from skysheep.tools.search_tools import SearchToolsTool
 from skysheep.tools.skill import LoadSkillTool
 
 ANNOTATION_KEYS = {"readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"}
@@ -80,6 +81,7 @@ CONTEXTUAL_TOOLS = [
     "spawn_agent",
     "check_task",
     "wait_task",
+    "search_tools",
 ]
 
 # safety（本地权限门的放行策略）与 read_only_hint（对外宿主/工具目录在调用前
@@ -143,6 +145,8 @@ def _build(name: str) -> Tool:
         return CheckTaskTool(None)
     if name == "wait_task":
         return WaitTaskTool(None)
+    if name == "search_tools":
+        return SearchToolsTool(ToolRegistry(), set())
     # 注解抽查要覆盖电脑/浏览器控制工具，它们默认关，这里显式打开
     return ToolRegistry(
         default_tools(computer_control=True, browser_control=True)

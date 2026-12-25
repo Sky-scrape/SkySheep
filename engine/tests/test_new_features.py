@@ -851,19 +851,25 @@ def test_skills_scope_protocol(home):
 
 
 def test_static_assets_send_no_store(home):
-    """手写前端资源必须带 Cache-Control: no-store。
+    """入口文档带 Cache-Control: no-store，手写 JS/CSS 带 no-cache + ETag。
 
-    前端零构建、文件名不带指纹：WebView 沿用缓存里的 app.js 会让我改了前端
-    却看不到效果，只能靠用户手动强刷。vendor/ 不在此列（mermaid 单文件 3.3MB，
-    靠 ETag 协商即可，否则局域网手机访问每次重下）。app-tools.js（工具配置
-    区块，从 app.js 拆出）与 app.js 同版配套，同样禁缓存。
+    前端零构建、文件名不带指纹：
+    - /、/static/index.html、/sw.js、/manifest.webmanifest 保持 no-store，
+      确保入口与 PWA 控制文件每次直取最新版；
+    - app.js / app-tools.js / app.css 走 no-cache + ETag 条件协商，既保证
+      改版后立刻校验拉新，又让未变资源返回 304 省下传输；
+    - vendor/ 不在此列（mermaid 单文件 3.3MB，靠 ETag 协商即可）。
     """
     with make_client(home, []) as client:
-        for path in ("/", "/static/app.js", "/static/app-tools.js", "/static/app.css",
-                     "/static/index.html"):
+        for path in ("/", "/static/index.html", "/sw.js", "/manifest.webmanifest"):
             r = client.get(path)
             assert r.status_code == 200, path
             assert "no-store" in r.headers.get("cache-control", ""), path
+        for path in ("/static/app.js", "/static/app-tools.js", "/static/app.css"):
+            r = client.get(path)
+            assert r.status_code == 200, path
+            assert "no-cache" in r.headers.get("cache-control", ""), path
+            assert r.headers.get("etag"), f"{path} 缺少 ETag"
         # vendor 仍然可缓存（ETag 协商）
         v = client.get("/static/vendor/qrcode.min.js")
         assert v.status_code == 200

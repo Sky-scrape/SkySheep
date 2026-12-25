@@ -22,12 +22,6 @@ from ..messages import (
     system_text,
 )
 from ..network import NetworkConfig, make_async_httpx2_client
-from .probe import _is_local
-
-if TYPE_CHECKING:
-    # 仅注解用：运行时延迟到建客户端时才导入（anthropic 包导入约 0.75s，启动期用不到）
-    from anthropic import AsyncAnthropic
-
 from .base import (
     Provider,
     ProviderDone,
@@ -37,6 +31,32 @@ from .base import (
     ProviderTextDelta,
     ProviderToolUse,
 )
+from .probe import _is_local
+
+if TYPE_CHECKING:
+    # 仅注解用：运行时延迟到建客户端时才导入（anthropic 包导入约 0.75s，启动期用不到）
+    from anthropic import AsyncAnthropic
+
+
+_MEMORY_SPLIT_MARKER = "\n# User memory（"
+
+
+def _build_system_blocks(sys: str) -> list[dict]:
+    """构建 Anthropic system blocks：把静态前导词与动态检索记忆分成两段缓存断点。
+
+    Anthropic 允许最多 4 个 ephemeral 断点（tools + system×2 + messages[-1]）：
+    即使每轮动态记忆随 query 变化，tools schema 与静态 system 前缀仍稳定命中缓存。
+    """
+    idx = sys.find(_MEMORY_SPLIT_MARKER)
+    if idx > 0:
+        prefix = sys[:idx]
+        mem = sys[idx:]
+        if prefix.strip() and mem.strip():
+            return [
+                {"type": "text", "text": prefix, "cache_control": {"type": "ephemeral"}},
+                {"type": "text", "text": mem, "cache_control": {"type": "ephemeral"}},
+            ]
+    return [{"type": "text", "text": sys, "cache_control": {"type": "ephemeral"}}]
 
 
 def _mark_cache_breakpoint(msgs: list[dict]) -> None:
@@ -194,12 +214,15 @@ class AnthropicProvider(Provider):
             "messages": msgs,
         }
         if sys:
-            kwargs["system"] = [{"type": "text", "text": sys, "cache_control": {"type": "ephemeral"}}]
+            kwargs["system"] = _build_system_blocks(sys)
         if tool_schemas:
-            kwargs["tools"] = [
+            tools_payload = [
                 {"name": s["name"], "description": s["description"], "input_schema": s["input_schema"]}
                 for s in tool_schemas
             ]
+            # 第 1 个缓存断点：固定工具定义尾部，防动态记忆或对话增长拖累 tool schema 重算
+            tools_payload[-1]["cache_control"] = {"type": "ephemeral"}
+            kwargs["tools"] = tools_payload
         # 思考强度 → 扩展思考预算（auto 不启用，保持服务默认行为）；
         # effort 覆盖（自动档实时估档，见 core/effort.py）优先于自身档位
         eff = effort or self.reasoning_effort

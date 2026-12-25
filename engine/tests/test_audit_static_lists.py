@@ -85,8 +85,9 @@ def test_sw_version_incremented_past_audit_baseline():
 
 
 def test_no_store_headers_on_real_http(home):
-    """真实起 app 实测：顶层 script 模块（派生清单）的响应头带 Cache-Control:
-    no-store，主线文件与 PWA 入口不缺席，vendor 仍走 ETag 协商不禁缓存。"""
+    """真实起 app 实测：顶层 script 模块与 app.css 带 Cache-Control: no-cache +
+    ETag（允许条件 304 协商并保证新鲜度），入口与 PWA 控制文件仍带 no-store，
+    vendor 仍走 ETag 协商不禁缓存。"""
     app = create_app(
         working_dir=home / "proj",
         provider_name="fake",
@@ -96,14 +97,24 @@ def test_no_store_headers_on_real_http(home):
         for name in _index_html_script_modules():
             r = client.get(f"/static/{name}")
             assert r.status_code == 200, name
-            assert "no-store" in r.headers.get("cache-control", ""), (
-                f"{name} 未带 Cache-Control: no-store（启发式缓存会让旧脚本混跑）")
-        # 修复前已在清单内的主线文件 / PWA 入口不得被顺手挤掉
-        for path in ("/", "/static/index.html", "/static/app.js", "/static/app-tools.js",
-                     "/static/app.css", "/manifest.webmanifest", "/sw.js"):
+            assert "no-cache" in r.headers.get("cache-control", ""), (
+                f"{name} 未带 Cache-Control: no-cache（启发式缓存会让旧脚本混跑）")
+            assert r.headers.get("etag"), f"{name} 缺少 ETag 无法条件协商"
+        # JS/CSS 走 no-cache + ETag 协商
+        for path in ("/static/app.js", "/static/app-tools.js", "/static/app.css"):
+            r = client.get(path)
+            assert r.status_code == 200, path
+            assert "no-cache" in r.headers.get("cache-control", ""), path
+            assert r.headers.get("etag"), f"{path} 缺少 ETag"
+        # 入口文档 / PWA 控制文件仍保持 no-store
+        for path in ("/", "/static/index.html", "/manifest.webmanifest", "/sw.js"):
             r = client.get(path)
             assert r.status_code == 200, path
             assert "no-store" in r.headers.get("cache-control", ""), path
+        # 大文本静态资源开启 gzip 透明压缩
+        gz = client.get("/static/app.js", headers={"Accept-Encoding": "gzip"})
+        assert gz.status_code == 200
+        assert gz.headers.get("content-encoding") == "gzip"
         # vendor 依旧可缓存（mermaid 单文件 3.3MB，靠 ETag 协商足够）
         v = client.get("/static/vendor/qrcode.min.js")
         assert v.status_code == 200

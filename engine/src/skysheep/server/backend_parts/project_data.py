@@ -88,6 +88,149 @@ def _html_escape(s: str) -> str:
     return (s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
+def _export_inline_md(line: str) -> str:
+    """转义并格式化行内 Markdown（保护行内代码不被加粗/链接误伤）。"""
+    escaped = _html_escape(line)
+    parts = re.split(r"(`[^`\n]{1,400}`)", escaped)
+    rendered: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1:
+            rendered.append(f"<code>{part[1:-1]}</code>")
+            continue
+        seg = re.sub(r"\*\*([^*\n]{1,400})\*\*", r"<b>\1</b>", part)
+        seg = re.sub(r"\*([^*\n]{1,400})\*", r"<i>\1</i>", seg)
+        seg = re.sub(r"~~([^~\n]{1,400})~~", r"<del>\1</del>", seg)
+        seg = re.sub(
+            r"\[([^\]]{1,300})\]\((https?://[^)\s]{1,1000})\)",
+            r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>',
+            seg,
+        )
+        rendered.append(seg)
+    return "".join(rendered)
+
+
+def _export_md_html(text: str) -> str:
+    """自包含 HTML 导出的轻量 Markdown 渲染（零外部依赖、全转义防注入）。"""
+    if not text:
+        return ""
+    lines = text.replace("\r\n", "\n").split("\n")
+    out: list[str] = []
+    para: list[str] = []
+    i = 0
+
+    def _flush_para() -> None:
+        if not para:
+            return
+        joined = "<br>".join(_export_inline_md(ln) for ln in para)
+        out.append(f"<p>{joined}</p>")
+        para.clear()
+
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+        # 围栏代码块
+        if stripped.startswith("```"):
+            _flush_para()
+            lang = stripped[3:].strip()[:40]
+            code_lines: list[str] = []
+            i += 1
+            while i < len(lines) and not lines[i].strip().startswith("```"):
+                code_lines.append(lines[i])
+                i += 1
+            lang_hdr = f'<div class="code-lang">{_html_escape(lang)}</div>' if lang else ""
+            out.append(
+                f'<div class="code-block">{lang_hdr}'
+                f'<pre><code>{_html_escape(chr(10).join(code_lines))}</code></pre></div>'
+            )
+            i += 1
+            continue
+        if not stripped:
+            _flush_para()
+            i += 1
+            continue
+        if re.fullmatch(r"([-*_])\1{2,}", stripped):
+            _flush_para()
+            out.append("<hr>")
+            i += 1
+            continue
+        hm = re.match(r"^(#{1,4})\s+(.+)$", ln)
+        if hm:
+            _flush_para()
+            lvl = len(hm.group(1))
+            out.append(f"<h{lvl}>{_export_inline_md(hm.group(2).strip())}</h{lvl}>")
+            i += 1
+            continue
+        # 表格（当前行和下一行分隔符 |---|）
+        if (
+            "|" in ln
+            and i + 1 < len(lines)
+            and re.match(r"^\s*\|?(\s*:?-{2,}:?\s*\|)+\s*:?-{2,}:?\s*\|?\s*$", lines[i + 1])
+        ):
+            _flush_para()
+            headers = [c.strip() for c in ln.strip().strip("|").split("|")]
+            i += 2
+            rows: list[list[str]] = []
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                rows.append([c.strip() for c in lines[i].strip().strip("|").split("|")])
+                i += 1
+            th_html = "".join(f"<th>{_export_inline_md(c)}</th>" for c in headers)
+            tr_html = "".join(
+                "<tr>" + "".join(f"<td>{_export_inline_md(c)}</td>" for c in r) + "</tr>"
+                for r in rows
+            )
+            out.append(f"<table><thead><tr>{th_html}</tr></thead><tbody>{tr_html}</tbody></table>")
+            continue
+        # 引用块
+        if ln.lstrip().startswith(">"):
+            _flush_para()
+            q_lines: list[str] = []
+            while i < len(lines) and lines[i].lstrip().startswith(">"):
+                q_lines.append(re.sub(r"^\s*>\s?", "", lines[i]))
+                i += 1
+            out.append(f"<blockquote>{_export_md_html(chr(10).join(q_lines))}</blockquote>")
+            continue
+        # 无序 / 有序 / 任务列表
+        lm = re.match(r"^\s*(?:[-*+]|\d+\.)\s+(.*)$", ln)
+        if lm:
+            _flush_para()
+            ordered = bool(re.match(r"^\s*\d+\.", ln))
+            tag = "ol" if ordered else "ul"
+            items: list[str] = []
+            while i < len(lines):
+                m_item = re.match(r"^\s*(?:[-*+]|\d+\.)\s+(.*)$", lines[i])
+                if not m_item:
+                    break
+                item_txt = m_item.group(1)
+                tm = re.match(r"^\[( |x|X)\]\s+(.*)$", item_txt)
+                if tm and not ordered:
+                    chk = " checked" if tm.group(1).lower() == "x" else ""
+                    items.append(
+                        f'<li class="task"><input type="checkbox" disabled{chk}> '
+                        f"{_export_inline_md(tm.group(2))}</li>"
+                    )
+                else:
+                    items.append(f"<li>{_export_inline_md(item_txt)}</li>")
+                i += 1
+            out.append(f"<{tag}>{''.join(items)}</{tag}>")
+            continue
+        para.append(ln)
+        i += 1
+    _flush_para()
+    return "\n".join(out)
+
+
+def _export_tool_brief(name: str, inp: dict) -> str:
+    """从工具输入参数挑一个简短可读的摘要。"""
+    if not isinstance(inp, dict):
+        return ""
+    for key in ("path", "target_file", "command", "query", "pattern", "url", "title"):
+        val = inp.get(key)
+        if val:
+            s = str(val).strip().replace("\n", " ")
+            return s[:80] + ("…" if len(s) > 80 else "")
+    return ""
+
+
 # 会话导出 HTML 模板：自包含单文件（无外部资源），纸墨配色与桌面端一致
 EXPORT_HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="zh-CN">
@@ -103,14 +246,42 @@ EXPORT_HTML_TEMPLATE = """<!DOCTYPE html>
   header h1 {{ font-size: 22px; margin: 0 0 6px; }}
   header .meta {{ color: #6b6459; font-size: 13px; }}
   .msg {{ border: 1.5px solid #c9bfa5; border-radius: 10px; padding: 12px 16px; margin: 12px 0;
-          background: #fffdf6; white-space: pre-wrap; overflow-wrap: break-word;
+          background: #fffdf6; overflow-wrap: break-word;
           box-shadow: 0 1px 3px rgba(29,26,22,.08); }}
-  .msg.user {{ background: #E8DFC7; border-color: #1D1A16; margin-left: 48px; }}
+  .msg.user {{ background: #E8DFC7; border-color: #1D1A16; margin-left: 48px; white-space: pre-wrap; }}
   .msg.ai {{ margin-right: 48px; }}
   .msg.tool {{ background: #faf7ee; color: #57503f; font-size: 13px; }}
   .msg.tool.err {{ border-color: #b03a2e; }}
+  .msg.tool summary {{ cursor: pointer; font-weight: 600; }}
   .msg pre {{ margin: 6px 0 0; white-space: pre-wrap; font: 12px/1.6 Consolas, monospace; }}
-  .msg .body {{ white-space: pre-wrap; overflow-wrap: break-word; }}
+  .msg .body {{ overflow-wrap: break-word; }}
+  .msg .body p {{ margin: 6px 0; }}
+  .msg .body h1, .msg .body h2, .msg .body h3, .msg .body h4 {{
+    margin: 12px 0 6px; border-bottom: 1px solid #e5dcc5; padding-bottom: 3px;
+  }}
+  .msg .body code {{
+    background: #f2ead5; padding: 1px 4px; border-radius: 4px; font: 13px Consolas, monospace;
+  }}
+  .msg .body .code-block {{
+    margin: 8px 0; border: 1px solid #c9bfa5; border-left: 3px solid #2b6cb0;
+    border-radius: 8px; background: #faf5e6; overflow: hidden;
+  }}
+  .msg .body .code-lang {{
+    padding: 2px 10px; font: 11px Consolas, monospace; color: #6b6459;
+    background: #f2ead5; border-bottom: 1px solid #e5dcc5;
+  }}
+  .msg .body .code-block pre {{ margin: 0; padding: 8px 10px; overflow-x: auto; white-space: pre; }}
+  .msg .body .code-block code {{ background: none; padding: 0; }}
+  .msg .body blockquote {{
+    margin: 8px 0; padding: 4px 12px; border-left: 3px solid #2b6cb0; background: #f7f2e4;
+  }}
+  .msg .body table {{ border-collapse: collapse; margin: 8px 0; width: 100%; font-size: 13px; }}
+  .msg .body th, .msg .body td {{ border: 1px solid #c9bfa5; padding: 5px 8px; text-align: left; }}
+  .msg .body th {{ background: #f2ead5; }}
+  .msg .body ul, .msg .body ol {{ margin: 6px 0; padding-left: 22px; }}
+  .msg .body li.task {{ list-style: none; margin-left: -14px; }}
+  .compaction {{ margin: 14px 0; padding: 5px 12px; text-align: center; font-size: 12px;
+                 color: #6b6459; background: #f2ead5; border: 1px dashed #c9bfa5; border-radius: 999px; }}
   .eta {{ display: inline-block; margin: 0 0 8px; padding: 2px 9px; font-size: 12px;
           color: #6b6459; border: 1px solid #c9bfa5; border-radius: 999px; }}
   .think {{ margin: 0 0 8px; padding: 6px 10px; background: #faf7ee;
@@ -190,6 +361,13 @@ class ProjectDataMixin:
         msgs = await self.store.load_messages(session_id)
         safe_title = re.sub(r"[^\w\-]+", "_", sess.title or sess.id)[:40] or sess.id
         if fmt == "html":
+            comp_fn = getattr(self.store, "list_compactions", None)
+            compactions = await comp_fn(session_id) if comp_fn else []
+            comp_by_seq = {
+                int(c["covered_through_seq"]): c
+                for c in compactions if c.get("covered_through_seq")
+            }
+            tool_uses_by_id: dict[str, tuple[str, dict]] = {}
             body = []
             for m in msgs:
                 if m.role == "system":
@@ -197,22 +375,46 @@ class ProjectDataMixin:
                 if m.role == "user":
                     body.append(f'<div class="msg user">{_html_escape(m.text)}</div>')
                 elif m.role == "assistant":
+                    for b in m.content:
+                        if getattr(b, "type", "") == "tool_use":
+                            tid = getattr(b, "id", "") or ""
+                            if tid:
+                                tool_uses_by_id[tid] = (getattr(b, "name", ""), getattr(b, "input", {}) or {})
                     # 用时芯片：有实测耗时的消息才加（旧消息没有）
                     chip = _export_eta_html(m)
                     # 思考过程：折叠块（<details> 无需 JS，与界面上的可折叠块对应）
                     think = _export_thinking_html(m)
-                    body.append(
-                        f'<div class="msg ai">{chip}{think}'
-                        f'<div class="body">{_html_escape(m.text)}</div></div>'
-                    )
+                    txt_html = _export_md_html(_export_body_text(m))
+                    if chip or think or txt_html:
+                        body.append(
+                            f'<div class="msg ai">{chip}{think}'
+                            f'<div class="body">{txt_html}</div></div>'
+                        )
                 elif m.role == "tool":
                     for b in m.content:
                         content = getattr(b, "content", "")
-                        err = " err" if getattr(b, "is_error", False) else ""
+                        tid = getattr(b, "tool_use_id", "") or ""
+                        tname, tinp = tool_uses_by_id.get(tid, ("", {}))
+                        err_flag = bool(getattr(b, "is_error", False))
+                        err_cls = " err" if err_flag else ""
+                        status_ico = "✗" if err_flag else "✓"
+                        brief = _export_tool_brief(tname, tinp)
+                        title = f"🔧 {_html_escape(tname or '工具')}"
+                        if brief:
+                            title += f" · <code>{_html_escape(brief)}</code>"
+                        title += f" · {status_ico}"
                         body.append(
-                            f'<div class="msg tool{err}">🔧 工具结果 · '
-                            f'<pre>{_html_escape(content[:1500])}</pre></div>'
+                            f'<details class="msg tool{err_cls}"><summary>{title}</summary>'
+                            f'<pre>{_html_escape(content[:2000]) or "(无输出)"}</pre></details>'
                         )
+                seq_val = getattr(m, "seq", None)
+                if seq_val and int(seq_val) in comp_by_seq:
+                    c = comp_by_seq[int(seq_val)]
+                    bm = c.get("before_messages", 0)
+                    am = c.get("after_messages", 0)
+                    body.append(
+                        f'<div class="compaction">🗜 上下文压缩（{bm} → {am} 条消息）</div>'
+                    )
             html = EXPORT_HTML_TEMPLATE.format(
                 title=_html_escape(sess.title or sess.id),
                 date=date.today().isoformat(),

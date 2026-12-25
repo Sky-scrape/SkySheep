@@ -443,6 +443,7 @@ class TaskManager:
         sandbox_level: str = "job",
         use_ripgrep: bool = True,
         network: NetworkConfig | None = None,
+        idle_wake_callback: Callable[[str, TaskRecord], object] | None = None,
     ) -> None:
         self._provider_factory = provider_factory
         self._working_dir = working_dir
@@ -453,6 +454,7 @@ class TaskManager:
         self._max_concurrent = max(1, int(max_concurrent))
         self._usage_recorder = usage_recorder
         self._event_emitter = event_emitter
+        self._idle_wake_callback = idle_wake_callback
         self._state_path = state_path  # 任务簿持久化位置（None = 不持久化）
         self._extra: list[Tool] | None = None
         self._extra_research: list[Tool] | None = None
@@ -811,6 +813,24 @@ class TaskManager:
         self._trim_tasks()
         self._notify_finished(rec)
         self._promote_queued()
+        if (
+            self._idle_wake_callback is not None
+            and rec.status in ("done", "error")
+            and not rec.result_delivered
+            and rec.session_id
+        ):
+            try:
+                self._idle_wake_callback(rec.session_id, rec)
+            except Exception:  # noqa: BLE001 - 唤醒回调不得打断任务收尾
+                pass
+
+    def has_active_for_session(self, session_id: str) -> bool:
+        """检查指定会话下是否仍有未结束（running / queued）的后台子代理任务。"""
+        sid = session_id or ""
+        return any(
+            r.session_id == sid and r.status in ("running", "queued")
+            for r in self._tasks.values()
+        )
 
     def _trim_tasks(self) -> None:
         """内存任务簿裁剪：活动任务全保留，终态记录只留最新 TASK_BOOK_KEEP 条。

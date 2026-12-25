@@ -105,13 +105,16 @@ class SessionModelMixin:
         # messages_offset 继续经 messages.earlier 向前翻页
         msgs, total, offset = await self.store.load_messages_window(
             new_sess.id, limit=HISTORY_SYNC_LIMIT)
+        tool_results = await self.store.load_tool_results_for_messages(new_sess.id, msgs)
+        compactions = await self.store.list_compactions(new_sess.id)
         return {
             "id": new_sess.id,
             "title": new_sess.title,
             "copied": n,
-            "messages": [_msg_brief(m) for m in msgs],
+            "messages": [_msg_brief(m, tool_results) for m in msgs],
             "messages_total": total,
             "messages_offset": offset,
+            "compactions": compactions,
         }
 
     async def resume_session(self, session_id: str) -> dict:
@@ -125,13 +128,17 @@ class SessionModelMixin:
         msgs = await self._reload_agent_history(rt.agent, session_id)
         # runtime 历史仍全量装配（模型上下文需要）；回包只下发尾部窗口，
         # 更早的由前端经 messages.earlier 翻页（大会话切标签不再整包下发）
-        briefs, total, offset = _window_briefs(
-            [m for m in msgs if m.role in ("user", "assistant")])
+        ua = [m for m in msgs if m.role in ("user", "assistant")]
+        tool_results = await self.store.load_tool_results_for_messages(
+            session_id, ua[-HISTORY_SYNC_LIMIT:])
+        compactions = await self.store.list_compactions(session_id)
+        briefs, total, offset = _window_briefs(ua, tool_results=tool_results)
         return {
             "id": sess.id, "title": sess.title, "summary": sess.summary,
             "messages": briefs,
             "messages_total": total,
             "messages_offset": offset,
+            "compactions": compactions,
         }
 
     # ---- 会话级模型（分屏独立选模型） ----
@@ -697,15 +704,40 @@ class SessionModelMixin:
 
     # ---- 会话观测（/compact /status 与上下文构成明细） ----
 
-    async def compact_now(self) -> dict:
-        """手动触发上下文压缩（/compact）。没有可压缩内容时返回 compacted=False。"""
+    async def compact_now(self, session_id: str | None = None) -> dict:
+        """手动触发上下文压缩（/compact）。没有可压缩内容时返回 compacted=False。
+
+        传入 session_id 时可对指定会话（如分屏列）做压缩；缺省沿用活动会话 self.agent。
+        """
+        target_sid = str(session_id or "").strip() or (self.session.id if self.session else None)
         agent = self.agent
+        if target_sid and (not self.session or target_sid != self.session.id):
+            await self._get_owned_session(target_sid, local=True)
+            existed = target_sid in self.runtimes
+            rt = await self._get_runtime(target_sid)
+            if rt.run_task is not None and not rt.run_task.done():
+                raise RuntimeError("当前轮还没结束，结束后再压缩。")
+            if not existed:
+                await self._reload_agent_history(rt.agent, target_sid)
+            agent = rt.agent
+        elif target_sid and target_sid in self.runtimes:
+            rt = self.runtimes[target_sid]
+            if rt.run_task is not None and not rt.run_task.done():
+                raise RuntimeError("当前轮还没结束，结束后再压缩。")
         ev = await compact_history(agent, keep_recent=self.cfg.compaction_keep_recent)
+        covered_seq = None
+        if ev is not None and target_sid:
+            covered_seq = await self._persist_pending_compaction(agent, target_sid)
         return {
             "compacted": ev is not None,
+            "session_id": target_sid or "",
             "before": ev.before_messages if ev else 0,
             "after": ev.after_messages if ev else 0,
             "summary_chars": ev.summary_chars if ev else 0,
+            "covered_through_seq": (
+                covered_seq if covered_seq is not None else (ev.covered_through_seq if ev else 0)
+            ),
+            "summary": ev.summary if ev else "",
             "context_tokens": agent.used_context_tokens(),
             "context_limit": agent.context_limit_tokens,
             "context_detail": self._context_detail(agent),

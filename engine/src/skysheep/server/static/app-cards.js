@@ -760,6 +760,19 @@ function advExportActions(meta, seq, tab) {
         .finally(() => { fix.disabled = false; });
     };
     box.appendChild(fix);
+    if (typeof openRelayWithGoal === "function") {
+      const toRelay = tcEl("button", "adv-to-relay", "转接力");
+      toRelay.title = "把成立项的修复指令带入接力总任务（不自动开跑，适合主屏复核、副屏修复）";
+      toRelay.onclick = (ev) => {
+        ev.stopPropagation();
+        toRelay.disabled = true;
+        request("adversarial.fix_prompt", { session_id: tab.sid, seq })
+          .then((r) => openRelayWithGoal(r.prompt))
+          .catch((e) => addNotice("生成接力任务失败: " + e.message))
+          .finally(() => { toRelay.disabled = false; });
+      };
+      box.appendChild(toRelay);
+    }
   }
   return box;
 }
@@ -844,6 +857,20 @@ function rtToTeamActions(meta, seq, tab) {
     }, "登记工单");
   };
   box.appendChild(button);
+  if (typeof openRelayWithGoal === "function") {
+    const toRelay = tcEl("button", "adv-to-relay", "转接力");
+    toRelay.title = "把本轮圆桌结论带入接力总任务（不自动开跑，适合主屏把关、副屏执行）";
+    toRelay.onclick = (ev) => {
+      ev.stopPropagation();
+      const msgEl = box.closest(".msg");
+      const bodyEl = msgEl ? msgEl.querySelector(".md") : null;
+      const summary = (bodyEl ? bodyEl.innerText : "").trim() || String(meta.topic || "").trim();
+      if (!summary) { addNotice("本轮圆桌暂无可带入的结论正文"); return; }
+      const clipped = summary.length > 2000 ? summary.slice(0, 2000) + "\n…（已截断，完整内容见主屏圆桌结论）" : summary;
+      openRelayWithGoal("【圆桌结论转接力】\n" + clipped);
+    };
+    box.appendChild(toRelay);
+  }
   return box;
 }
 

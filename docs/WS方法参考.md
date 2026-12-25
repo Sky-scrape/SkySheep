@@ -2,8 +2,8 @@
 
 > 本文件由 engine/tools/gen_ws_reference.py 自动生成，改协议后重跑 `uv run python tools/gen_ws_reference.py`，勿手改。
 
-- 生成时间：2026-12-02 08:27:52
-- 方法总数：353（本机专属 local_only 193 个）
+- 生成时间：2026-12-07 08:46:59
+- 方法总数：354（本机专属 local_only 193 个）
 - 说明：dispatch handler 的 docstring 首行；无 docstring 记「—」。
 - local_only：是 = 远程客户端（局域网 / Tailscale 持令牌）不可调用，仅桌面端本机可执行。
 
@@ -16,6 +16,7 @@
 | chat.status |  | — |
 | events.replay |  | 断线重连补帧：返回 after_seq 之后本会话已下发的事件。 |
 | chat.compact | 是 | — |
+| chat.cancel_queued |  | 取消某会话尚在队列中等待执行的轮次。远程连接仅允许作用于自己绑定的会话。 |
 | chat.aux |  | — |
 | permission.respond |  | — |
 | permission.mode |  | — |

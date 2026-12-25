@@ -43,6 +43,7 @@ from skysheep.tools import _TOOL_SPECS
 from skysheep.tools.base import Tool
 from skysheep.tools.fs import ReadFileTool
 from skysheep.tools.pipeline import PipelineWriteTool
+from skysheep.tools.search_tools import SearchToolsTool
 from skysheep.tools.skill import LoadSkillTool
 
 # ---- 收集：递归走 Tool.__subclasses__() ---------------------------------
@@ -142,6 +143,10 @@ WHITELIST: dict[type[Tool], str] = {
     ),
     TeamDeliverTool: (
         "构造注入 TeamOrchestrator：同 TeamAssignTool——总管内部七件套，按队构造"
+    ),
+    SearchToolsTool: (
+        "构造注入 ToolRegistry + 解锁集合（tools/search_tools.py __init__）："
+        "仅在存在延迟加载工具（如大量 MCP 工具）时由 Agent / _build_full_registry 按需挂入"
     ),
 }
 

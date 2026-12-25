@@ -127,11 +127,29 @@ async def _h_events_replay(backend: ServerBackend, params: dict, emit, local: bo
         after = int(params.get("after_seq", 0) or 0)
     except (TypeError, ValueError):
         after = 0
+    if params.get("subscribe"):
+        backend.subscribe_session_events(sid, getattr(emit, "_source_emit", emit))
     return backend.replay_events(sid, after_seq=max(0, after))
 
 
 async def _h_chat_compact(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
-    return await backend.compact_now()
+    sid = str(params.get("session_id", "") or "").strip() if isinstance(params, dict) else ""
+    return await backend.compact_now(session_id=sid or None)
+
+
+async def _h_chat_cancel_queued(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
+    """取消某会话尚在队列中等待执行的轮次。远程连接仅允许作用于自己绑定的会话。"""
+    sid = str(params.get("session_id", "") or "").strip() if isinstance(params, dict) else ""
+    only = _remote_scope(local)
+    if only is not None:
+        if not only:
+            return {"cancelled": False, "pending": 0, "session_id": ""}
+        sid = only
+    try:
+        idx = int(params.get("index", -1)) if isinstance(params, dict) else -1
+    except (TypeError, ValueError):
+        idx = -1
+    return await backend.cancel_queued(session_id=sid or None, index=idx)
 
 
 async def _h_chat_aux(backend: ServerBackend, params: dict, emit, local: bool) -> dict:
@@ -392,6 +410,7 @@ METHODS: dict[str, _WsMethod] = {
         _h_chat_compact, local_only=True,
         local_error="压缩上下文只能在桌面端本机执行",
     ),
+    "chat.cancel_queued": _WsMethod(_h_chat_cancel_queued),
     "chat.aux": _WsMethod(_h_chat_aux),
     "permission.respond": _WsMethod(_h_permission_respond),
     "permission.mode": _WsMethod(_h_permission_mode),

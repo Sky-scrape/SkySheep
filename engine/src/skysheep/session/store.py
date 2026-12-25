@@ -229,6 +229,17 @@ CREATE TABLE IF NOT EXISTS channel_sources (
 -- 历史上这里还并排建过一个同列重复的 idx_messages_session（写放大与存储双倍），
 -- 已从 SCHEMA 移除，旧库里残留的由 connect() 的迁移 DROP 掉。
 CREATE INDEX IF NOT EXISTS idx_messages_session_seq ON messages(session_id, seq);
+CREATE TABLE IF NOT EXISTS session_compactions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    summary_text TEXT NOT NULL,
+    summary_preview TEXT NOT NULL DEFAULT '',
+    covered_through_seq INTEGER NOT NULL,
+    before_messages INTEGER NOT NULL DEFAULT 0,
+    after_messages INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_compactions_sid_id ON session_compactions(session_id, id DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_project_created ON sessions(project_id, created_at);
 CREATE TABLE IF NOT EXISTS project_tasks (
@@ -527,10 +538,11 @@ _COLUMN_MIGRATIONS: tuple[tuple[str, str], ...] = (
 #     看「带病跑完」）。
 # v15：relay_pairs 增 handoff_mode / max_turns / shared_constraints /
 #     seed_context / final_summary（接力结构化交付、盲审交接与汇总）。
+# v16：新增 session_compactions（持久化上下文压缩断点与摘要，避免 LRU 回收/重启后重复压缩）。
 # 写入 PRAGMA user_version，用于降级检测——旧版程序打开新版库时，缺列补列
 # 只能「新版本向前兼容旧库」，反向没有保障（新列在新代码里可能有 NOT NULL
 # 语义，旧程序写出来的行会破约束）；拒绝打开并把后果说清楚，比静默写坏强。
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 
 class _SharedConnRetry:
@@ -665,6 +677,11 @@ class SessionStore(
             )
         await self._db.execute("PRAGMA synchronous=NORMAL")
         await self._db.execute("PRAGMA busy_timeout=5000")
+        for _pragma in ("PRAGMA temp_store=MEMORY", "PRAGMA cache_size=-16000"):
+            try:
+                await self._db.execute(_pragma)
+            except Exception as e:  # noqa: BLE001 - 调优项失败不拦启动
+                logger.warning("会话库连接调优失败（%s，不影响使用）：%s", _pragma, e)
         # 降级防护：库里版本号比程序新，说明这个库被更新版本的 SkySheep 打开过。
         # 旧程序没有对应列的语义认知，继续写可能破约束/写坏数据，明确拒绝。
         cur = await self._db.execute("PRAGMA user_version")
@@ -931,6 +948,11 @@ class SessionStore(
                     conn.row_factory = aiosqlite.Row
                     await conn.execute("PRAGMA busy_timeout=5000")
                     await conn.execute("PRAGMA synchronous=NORMAL")
+                    for _pragma in ("PRAGMA temp_store=MEMORY", "PRAGMA cache_size=-16000"):
+                        try:
+                            await conn.execute(_pragma)
+                        except Exception as e:  # noqa: BLE001 - 调优项失败不拦写入
+                            logger.warning("独立写连接调优失败（%s，不影响使用）：%s", _pragma, e)
                     self._writer = conn
                 try:
                     await conn.execute("BEGIN IMMEDIATE")

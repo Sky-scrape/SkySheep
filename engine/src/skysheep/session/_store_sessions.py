@@ -279,9 +279,15 @@ class SessionsMixin:
         """删除 seq 在锚点之后（或含锚点）的消息，返回删除条数。"""
         assert self._db
         op = ">=" if include_self else ">"
+        cutoff = int(seq) if include_self else int(seq) + 1
 
         async def txn(conn: aiosqlite.Connection) -> int:
             await self._fts_delete(conn, f"session_id = ? AND seq {op} ?", (session_id, seq))
+            await conn.execute(
+                "DELETE FROM session_compactions"
+                " WHERE session_id = ? AND covered_through_seq >= ?",
+                (session_id, cutoff),
+            )
             cur = await conn.execute(
                 f"DELETE FROM messages WHERE session_id = ? AND seq {op} ?",
                 (session_id, seq),
@@ -313,6 +319,29 @@ class SessionsMixin:
                 if cur2.lastrowid is not None:
                     await self._fts_insert(conn, int(cur2.lastrowid), r["content"])
                 n += 1
+            cur_c = await conn.execute(
+                "SELECT summary_text, summary_preview, covered_through_seq,"
+                " before_messages, after_messages, created_at"
+                " FROM session_compactions"
+                " WHERE session_id = ? AND covered_through_seq <= ? ORDER BY id ASC",
+                (src_session, upto_seq),
+            )
+            for cr in await cur_c.fetchall():
+                await conn.execute(
+                    "INSERT INTO session_compactions"
+                    " (session_id, summary_text, summary_preview, covered_through_seq,"
+                    "  before_messages, after_messages, created_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        dst_session,
+                        cr["summary_text"],
+                        cr["summary_preview"],
+                        cr["covered_through_seq"],
+                        cr["before_messages"],
+                        cr["after_messages"],
+                        cr["created_at"],
+                    ),
+                )
             return n
 
         return await self._write_txn(txn)
@@ -468,6 +497,9 @@ class SessionsMixin:
 
         async def txn(conn: aiosqlite.Connection) -> None:
             await self._fts_delete(conn, "session_id = ?", (session_id,))
+            await conn.execute(
+                "DELETE FROM session_compactions WHERE session_id = ?", (session_id,)
+            )
             await conn.execute("DELETE FROM messages WHERE session_id = ?", (session_id,))
             await conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             await conn.execute(
@@ -501,21 +533,74 @@ class SessionsMixin:
             raise RuntimeError(
                 f"消息未写入会话库（会话 {session_id}）：写入返回空行号"
             )
-        async with self._writer_lock:
-            conn = self._writer or self._db
-            cur = await conn.execute("SELECT 1 FROM messages WHERE id = ?", (row_id,))
-            exists = await cur.fetchone()
-        if exists is None:
-            logger.error(
-                "消息落库后读不回来：session=%s rowid=%s db=%s",
-                session_id, row_id, self.path,
-            )
-            raise RuntimeError(
-                "消息落库后读不回来：数据库可能被替换或写入未生效"
-                f"（会话 {session_id}，库 {self.path.name}）"
-            )
         message.seq = seq
         return row_id
+
+    async def append_messages_batch(
+        self,
+        session_id: str,
+        messages: list[Message] | Iterable[Message],
+        *,
+        touch: bool = True,
+        summary: str | None = None,
+    ) -> list[int]:
+        """在单个写事务内批量追加消息，并可选同步更新 updated_at 与 summary。
+
+        逐条 execute（不用 executemany）以拿到每行 lastrowid 供 FTS 同步；
+        m.seq 仅在事务提交成功后回填，失败/回滚时不污染内存对象。
+        """
+        assert self._db
+        msgs = list(messages)
+        if not msgs and not touch and summary is None:
+            return []
+        payload = [(m, m.model_dump_json()) for m in msgs]
+
+        async def txn(conn: aiosqlite.Connection) -> list[tuple[Message, int, int]]:
+            assigned: list[tuple[Message, int, int]] = []
+            if payload:
+                cur = await conn.execute(
+                    "SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?",
+                    (session_id,),
+                )
+                row = await cur.fetchone()
+                next_seq = int(row[0]) if row and row[0] is not None else 1
+                for idx, (m, content_json) in enumerate(payload):
+                    seq = next_seq + idx
+                    cur = await conn.execute(
+                        "INSERT INTO messages (session_id, seq, role, content, created_at)"
+                        " VALUES (?, ?, ?, ?, ?)",
+                        (session_id, seq, m.role, content_json, time.time()),
+                    )
+                    row_id = cur.lastrowid
+                    if row_id is None:
+                        raise RuntimeError(
+                            f"消息未写入会话库（会话 {session_id}）：写入返回空行号"
+                        )
+                    await self._fts_insert(conn, int(row_id), content_json)
+                    assigned.append((m, seq, int(row_id)))
+            if touch and summary is not None:
+                await conn.execute(
+                    "UPDATE sessions SET updated_at = ?, summary = ? WHERE id = ?",
+                    (time.time(), summary, session_id),
+                )
+            elif touch:
+                await conn.execute(
+                    "UPDATE sessions SET updated_at = ? WHERE id = ?",
+                    (time.time(), session_id),
+                )
+            elif summary is not None:
+                await conn.execute(
+                    "UPDATE sessions SET summary = ? WHERE id = ?",
+                    (summary, session_id),
+                )
+            return assigned
+
+        assigned = await self._write_txn(txn)
+        row_ids: list[int] = []
+        for m, seq, row_id in assigned:
+            m.seq = seq
+            row_ids.append(row_id)
+        return row_ids
 
     async def replace_message(self, session_id: str, message: Message) -> bool:
         """按 (session_id, seq) 重写一条已落库消息的内容。"""
@@ -581,6 +666,137 @@ class SessionsMixin:
         total = int(row["total"] or 0)
         offset = int(row["before_cnt"] or 0)
         return win, total, offset
+
+    async def load_tool_results_for_messages(
+        self, session_id: str, msgs: list[Message], preview_limit: int = 1200,
+    ) -> dict[str, dict]:
+        """按窗口内 assistant 消息携带的 tool_use_id 关联提取对应 tool_result 摘要。
+
+        历史窗口保持只按 user/assistant 分页与计数，同时一次性捞回对应区间的 tool 行
+        避免刷新/重启/分屏预览丢失执行过程卡片；无工具调用的窗口零额外查询。
+        """
+        assert self._db
+        wanted: set[str] = set()
+        min_seq: int | None = None
+        for m in msgs:
+            if m.role != "assistant":
+                continue
+            uses = [b for b in m.content if getattr(b, "type", "") == "tool_use" and getattr(b, "id", "")]
+            if uses:
+                for b in uses:
+                    wanted.add(b.id)
+                if m.seq is not None and (min_seq is None or m.seq < min_seq):
+                    min_seq = m.seq
+        if not wanted:
+            return {}
+        cond = "session_id = ? AND role = 'tool'"
+        args: list = [session_id]
+        if min_seq is not None:
+            cond += " AND seq > ?"
+            args.append(int(min_seq))
+        cur = await self._db.execute(
+            f"SELECT content FROM messages WHERE {cond} ORDER BY seq ASC",
+            tuple(args),
+        )
+        out: dict[str, dict] = {}
+        for row in await cur.fetchall():
+            try:
+                tm = Message.model_validate_json(row["content"])
+            except Exception:  # noqa: BLE001
+                continue
+            for blk in tm.content:
+                if getattr(blk, "type", "") != "tool_result":
+                    continue
+                tid = getattr(blk, "tool_use_id", "")
+                if tid not in wanted:
+                    continue
+                raw = str(getattr(blk, "content", "") or "")
+                truncated = len(raw) > preview_limit
+                out[tid] = {
+                    "preview": (raw[:preview_limit] + "…") if truncated else raw,
+                    "is_error": bool(getattr(blk, "is_error", False)),
+                    "truncated": truncated,
+                }
+        return out
+
+    async def save_compaction(
+        self,
+        session_id: str,
+        *,
+        summary_text: str,
+        covered_through_seq: int,
+        before_messages: int = 0,
+        after_messages: int = 0,
+        summary_preview: str = "",
+    ) -> int:
+        """持久化一条上下文压缩断点，供 runtime 重建与前端历史分隔条恢复。"""
+        assert self._db
+        now = time.time()
+
+        async def txn(conn: aiosqlite.Connection) -> int:
+            cur = await conn.execute(
+                "INSERT INTO session_compactions"
+                " (session_id, summary_text, summary_preview, covered_through_seq,"
+                "  before_messages, after_messages, created_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    session_id,
+                    summary_text,
+                    summary_preview,
+                    int(covered_through_seq),
+                    int(before_messages),
+                    int(after_messages),
+                    now,
+                ),
+            )
+            return int(cur.lastrowid or 0)
+
+        return await self._write_txn(txn)
+
+    async def latest_compaction(self, session_id: str) -> dict | None:
+        """取会话最新一条持久化压缩断点；没有返回 None。"""
+        assert self._db
+        cur = await self._db.execute(
+            "SELECT id, summary_text, summary_preview, covered_through_seq,"
+            " before_messages, after_messages, created_at"
+            " FROM session_compactions"
+            " WHERE session_id = ? ORDER BY id DESC LIMIT 1",
+            (session_id,),
+        )
+        r = await cur.fetchone()
+        if r is None:
+            return None
+        return {
+            "id": r["id"],
+            "summary_text": r["summary_text"],
+            "summary": r["summary_preview"],
+            "covered_through_seq": int(r["covered_through_seq"] or 0),
+            "before_messages": int(r["before_messages"] or 0),
+            "after_messages": int(r["after_messages"] or 0),
+            "created_at": r["created_at"],
+        }
+
+    async def list_compactions(self, session_id: str) -> list[dict]:
+        """按发生顺序列出会话的压缩断点元数据（轻量版，给前端画分隔条）。"""
+        assert self._db
+        cur = await self._db.execute(
+            "SELECT id, summary_preview, covered_through_seq,"
+            " before_messages, after_messages, created_at"
+            " FROM session_compactions"
+            " WHERE session_id = ? ORDER BY id ASC",
+            (session_id,),
+        )
+        return [
+            {
+                "id": r["id"],
+                "summary": r["summary_preview"],
+                "covered_through_seq": int(r["covered_through_seq"] or 0),
+                "before_messages": int(r["before_messages"] or 0),
+                "after_messages": int(r["after_messages"] or 0),
+                "created_at": r["created_at"],
+            }
+            for r in await cur.fetchall()
+        ]
 
     async def search_messages(
         self, project_id: int | None, query: str, limit: int = 20, scope: str = "project"

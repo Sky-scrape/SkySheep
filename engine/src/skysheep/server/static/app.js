@@ -32,198 +32,9 @@
 history.pushState(null, "", location.href);
 addEventListener("popstate", () => history.pushState(null, "", location.href));
 
-// ---------- 迷你 Markdown 渲染（先转义再渲染，安全） ----------
-function escapeHtml(s) {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
 // 两位补零的全局助手：时间戳/日期格式化多处要用（原先十来处各自局部重写）
 function pad2(n) { return String(n).padStart(2, "0"); }
-// ---------- 迷你 Markdown 的块级解析辅助 ----------
-// 表格 / 列表按行扫描：先把整段切成行，再整块替换成 HTML，最后用空行把块级元素
-// 与相邻段落隔开（否则 <table> 会被塞进 <p> 里，浏览器解析出来的结构不可预期）。
-const MD_BLOCK_RE = /^<(h\d|ul|ol|pre|blockquote|table|hr)[\s>]/;
-
-function mdSplitRow(line) {
-  let s = line.trim();
-  if (s.startsWith("|")) s = s.slice(1);
-  if (s.endsWith("|")) s = s.slice(0, -1);
-  return s.split("|").map((c) => c.trim());
-}
-
-/** GFM 分隔行：只由 - : | 与空白组成，且每格至少有连字符。 */
-function mdIsTableSep(line) {
-  const s = line.trim();
-  if (!s.includes("-") || !/^\|?[\s:|-]+\|?$/.test(s)) return false;
-  const cells = mdSplitRow(s);
-  return cells.length > 0 && cells.every((c) => /^:?-+:?$/.test(c));
-}
-
-function mdAlign(cell) {
-  const left = cell.startsWith(":"), right = cell.endsWith(":");
-  if (left && right) return "ta-c";
-  if (right) return "ta-r";
-  if (left) return "ta-l";
-  return "";
-}
-
-/** 把「表头 + 分隔行 + 连续数据行」整块转成 table；无表格则原样返回。 */
-function mdTables(text) {
-  const lines = text.split("\n");
-  const out = [];
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (line.includes("|") && i + 1 < lines.length && mdIsTableSep(lines[i + 1])) {
-      const head = mdSplitRow(line);
-      const aligns = mdSplitRow(lines[i + 1]).map(mdAlign);
-      const rows = [];
-      let j = i + 2;
-      while (j < lines.length && lines[j].trim() !== "" && lines[j].includes("|")
-             && !mdIsTableSep(lines[j])) {
-        rows.push(mdSplitRow(lines[j]));
-        j++;
-      }
-      const cell = (tag, txt, k) =>
-        aligns[k] ? `<${tag} class="${aligns[k]}">${txt}</${tag}>` : `<${tag}>${txt}</${tag}>`;
-      const thead = "<tr>" + head.map((c, k) => cell("th", c, k)).join("") + "</tr>";
-      const tbody = rows.map((r) => {
-        // 行内单元格数少于表头时补空，多于表头时忽略多余列（列宽以表头为准）
-        const cells = head.map((_, k) => cell("td", r[k] === undefined ? "" : r[k], k));
-        return "<tr>" + cells.join("") + "</tr>";
-      }).join("");
-      out.push("", `<table class="md-table"><thead>${thead}</thead><tbody>${tbody}</tbody></table>`, "");
-      i = j - 1;
-      continue;
-    }
-    out.push(line);
-  }
-  return out.join("\n");
-}
-
-/** 无序/有序列表，支持一层缩进嵌套；块级元素用空行隔开。 */
-function mdLists(text) {
-  const lines = text.split("\n");
-  const out = [];
-  const item = (l) => /^(\s*)([-*]|\d+\.)\s+(.*)$/.exec(l);
-  for (let i = 0; i < lines.length; i++) {
-    const m = item(lines[i]);
-    if (!m) { out.push(lines[i]); continue; }
-    const items = [];
-    while (i < lines.length) {
-      const mm = item(lines[i]);
-      if (!mm) break;
-      const indent = mm[1].replace(/\t/g, "  ").length;
-      items.push({
-        depth: indent >= 2 ? 1 : 0,
-        ordered: !/^[-*]$/.test(mm[2]),
-        text: mm[3],
-      });
-      i++;
-    }
-    i--;
-    // 首项总是顶层：空行会把「缩进子项」单独切成一块，否则会生成没有父项的嵌套列表
-    if (items.length) items[0].depth = 0;
-    // 每一层用自己那一层的标记类型（有序列表里嵌无序子项时，子列表该是 ul 而不是 ol）
-    const topTag = items[0].ordered ? "ol" : "ul";
-    const sub = items.find((x) => x.depth === 1);
-    const subTag = sub && sub.ordered ? "ol" : "ul";
-    let html = "";
-    let openTop = false, openNested = false;
-    for (const it of items) {
-      if (it.depth === 0) {
-        if (openNested) { html += `</${subTag}>`; openNested = false; }
-        if (openTop) html += "</li>";
-        else { html += `<${topTag}>`; openTop = true; }
-        html += `<li>${it.text}`;
-      } else {
-        if (!openNested) { html += `<${subTag}>`; openNested = true; }
-        else html += "</li>";
-        html += `<li>${it.text}`;
-      }
-    }
-    if (openNested) html += `</${subTag}>`;
-    if (openTop) html += `</li></${topTag}>`;
-    out.push("", html, "");
-  }
-  return out.join("\n");
-}
-
-// 单条消息 markdown 全套渲染的长度上限：超过就降级为「先 escapeHtml 再换行」的
-// 纯文本渲染（对抗审查 DoS 加固）。128KB 级的长文跑全套结构规则本就吃力，病态
-// 构造更会在流式期间被 80ms tick 反复重放；宁可保读性不保排版。
-const MD_PLAIN_LIMIT = 128 * 1024;
-
-function renderMarkdown(src) {
-  // 超长降级路径同样先 escapeHtml 再做结构替换（换行 → <br>），转义顺序不变
-  if ((src || "").length > MD_PLAIN_LIMIT) {
-    return escapeHtml(src).replace(/\n/g, "<br>");
-  }
-  const codeBlocks = [];
-  let text = escapeHtml(src || "");
-  // 围栏代码块（mermaid 图表：交给 mermaid.run 渲染成 SVG，见 renderMermaidIn；
-  // 普通代码块带语言标记，收尾时由 highlightCodeIn 语法高亮，流式期间保持原文）
-  text = text.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
-    const l = (lang || "").toLowerCase();
-    const html = l === "mermaid"
-      ? `<div class="mermaid">${code.replace(/\n$/, "")}</div>`
-      : `<pre><code${l ? ` class="language-${l}"` : ""}>${code.replace(/\n$/, "")}</code></pre>`;
-    const i = codeBlocks.push(html) - 1;
-    return `\u0000CODE${i}\u0000`;
-  });
-  // 行内代码
-  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // 表格必须在标题/分隔线/列表之前处理：否则 | 与 - 会被别的规则吃掉
-  text = mdTables(text);
-  // 标题
-  text = text.replace(/^#### (.*)$/gm, "<h4>$1</h4>")
-             .replace(/^### (.*)$/gm, "<h3>$1</h3>")
-             .replace(/^## (.*)$/gm, "<h2>$1</h2>")
-             .replace(/^# (.*)$/gm, "<h1>$1</h1>");
-  // 分隔线（独占一行）
-  text = text.replace(/^ {0,3}(?:-{3,}|\*{3,}|_{3,})[ \t]*$/gm, "\n<hr>\n");
-  // 引用块：连续的 > 行合并成一个 blockquote（逐行各包一个会把多行引用碎成 N 段）
-  text = text.replace(/(?:^&gt; ?[^\n]*\n?)+/gm, (run) => {
-    const inner = run.split("\n")
-      .filter((l) => l !== "")
-      .map((l) => l.replace(/^&gt; ?/, ""))
-      .join("<br>");
-    return "<blockquote>" + inner + "</blockquote>\n";
-  });
-  text = mdLists(text);
-  // 粗体 / 斜体 / 删除线 / 链接
-  text = text.replace(/\*\*([^*]+)\*\*/g, "<b>$1</b>");
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<i>$2</i>");
-  text = text.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
-  // 外链一律 rel="noopener noreferrer"（安全审查低危项）：模型输出里的链接
-  // 打开后，新窗口拿不到 window.opener，也带不走 Referer。
-  // 回溯护栏（对抗审查 DoS 项）：旧写法 [^\]]+ 对大量未闭合 `[` 平方级回溯
-  // （实测 200KB 病态文单次全量渲染 30 秒以上，流式期间每 80ms tick 重放一遍）。
-  // 两道防线：① 廉价预检——文本里连 `](` 都没有时整条规则直接跳过（indexOf 线性）；
-  // ② 长度界——链接文本 ≤500、URL ≤2000，单个候选位置的最坏回溯封顶，整体从
-  // 平方级降到线性。转义顺序不动：仍是对 escapeHtml 之后的 text 做结构替换。
-  if (text.includes("](")) {
-    text = text.replace(
-      /\[([^\]]{1,500})\]\((https?:[^)]{1,2000})\)/g,
-      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
-    );
-  }
-  // 段落（代码块此时还是占位符，同样不能再包一层 <p>）
-  const parts = text.split(/\n{2,}/).map((p) => {
-    const t = p.trim();
-    return MD_BLOCK_RE.test(t) || /^\u0000CODE\d+\u0000$/.test(t)
-      ? p
-      : `<p>${p.replace(/\n/g, "<br>")}</p>`;
-  });
-  text = parts.join("");
-  // 还原代码块（占位符可能被模型在正文里伪造：越界索引一律替换为空，
-  // 不能把 "undefined" 渲染出来）
-  text = text.replace(/\u0000CODE(\d+)\u0000/g, (_, i) => codeBlocks[i] ?? "");
-  return text;
-}
+// Markdown 与公式渲染函数（escapeHtml / mdTables / mdLists / renderMarkdown）已拆至 app-markdown.js（先于本文件加载）
 
 // ---------- WebSocket 客户端 ----------
 let ws = null;
@@ -768,10 +579,12 @@ async function openSplitPane(sid, title) {
     '<button class="split-refresh" title="重新拉取这个会话的最新消息">⟳</button>' +
     '<button class="split-close" title="关闭这一栏">✕</button></div>' +
     '<div class="chat-log split-log"></div>' +
+    '<div class="split-perm-bar" hidden role="alert"></div>' +
     (readonly
       ? '<div class="split-readonly">该会话属于其他项目：分屏只读查看。在侧栏切到该项目后打开，即可继续对话。</div>'
       : '<div class="ui-resizer ui-resizer-h split-cp-resizer" title="拖动调整输入区高度  双击恢复默认"></div>' +
     '<div class="split-composer">' +
+    '<div class="queue-dock split-queue-dock hidden"></div>' +
     '<div class="image-tray split-image-tray hidden"></div>' +
     '<div class="ref-tray split-ref-tray hidden"></div>' +
     '<textarea class="split-input" rows="2" placeholder="描述你的任务…（Enter 发送 / Shift+Enter 换行）"></textarea>' +
@@ -800,6 +613,7 @@ async function openSplitPane(sid, title) {
     '<button class="split-model" data-role="model" title="这一栏使用的模型（点击更换，只影响本栏）">' +
     '<svg class="sm-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="10" y="10" width="4" height="4"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg>' +
     '<span class="sm-txt"></span></button>' +
+    '<button type="button" class="split-stop btn-ghost danger" hidden title="停止这一栏正在进行的轮次">⏹ 停止</button>' +
     '<button class="split-send btn-primary" title="发送（Enter）">' +
     '<svg class="send-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 2 15 22 11 13 2 9Z"/><path d="M22 2 11 13"/></svg>' +
     '<span class="send-txt">发送</span></button></div></div>');
@@ -836,6 +650,7 @@ async function openSplitPane(sid, title) {
     readonly: readonly,
     streamingEl: null, streamingText: "", thinkText: "", thinkEl: null,
     lastAssistantText: "", _toolCards: new Map(),
+    usageIn: 0, usageOut: 0, _queuedTurns: [], _lastTurnRequest: null, _compactions: [],
     // 列是完整会话：附件/引用/权限三档/上下文明细都在列上（与主栏标签各自独立）
     images: [], refs: [], acceptMode: null, ctxDetail: null,
     // 协作模板名（一次性，随本轮发送消费）：与主栏 activeTab.template 同语义
@@ -853,7 +668,7 @@ async function openSplitPane(sid, title) {
   syncSplitTop();
   // 本列自己的消息导航条（与主栏同一套圆点/高亮/跳转；CSS 按列宽缩小一点）
   pane.minimap = createChatMinimap(col, { log: pane.logEl });
-  const reload = () => renderHistory(pane, info.messages || [], info.messages_offset);
+  const reload = () => renderHistory(pane, info.messages || [], info.messages_offset, info.compactions);
   col.querySelector(".split-close").onclick = () => closeSplitPane(pane);
   col.querySelector(".split-refresh").onclick = async () => {
     // 运行中不刷新：renderHistory 会清空日志，而流式增量还写进已被摘除的
@@ -863,7 +678,7 @@ async function openSplitPane(sid, title) {
       const fresh = await request("session.peek_messages", { id: sid });
       pane.title = fresh.title || pane.title;
       col.querySelector(".split-title").textContent = pane.title;
-      renderHistory(pane, fresh.messages || [], fresh.messages_offset);
+      renderHistory(pane, fresh.messages || [], fresh.messages_offset, fresh.compactions);
     } catch (e) { paneNotice(pane, "刷新分屏失败: " + e.message); }
   };
   reload();
@@ -880,11 +695,34 @@ async function openSplitPane(sid, title) {
   // 闪电/圆桌/团队是每列独立的发送参数，随发送带上
   const input = col.querySelector(".split-input");
   const sendBtn = col.querySelector(".split-send");
+  const stopBtn = col.querySelector(".split-stop");
+  if (stopBtn) {
+    stopBtn.onclick = async () => {
+      if (stopBtn.disabled) return;
+      stopBtn.disabled = true;
+      stopBtn.textContent = "正在停止…";
+      pane._stopRequested = true;
+      try {
+        const res = await request("stop", { session_id: sid });
+        if (res && res.cancelled === false) {
+          pane._stopRequested = false;
+          stopBtn.disabled = false;
+          stopBtn.textContent = "⏹ 停止";
+          paneNotice(pane, "这一栏当前轮已经结束");
+        }
+      } catch (e) {
+        pane._stopRequested = false;
+        stopBtn.disabled = false;
+        stopBtn.textContent = "⏹ 停止";
+        paneNotice(pane, "停止失败: " + e.message);
+      }
+    };
+  }
   const doSend = async () => {
     const text = input.value.trim();
     const images = pane.images.slice();
     const refs = pane.refs.slice();
-    if ((!text && !images.length) || pane.running) return;
+    if (!text && !images.length) return;
     // 本栏选了协作模板：先跑预检（团队模板 needs != read 时弹清单），
     // 取消就停在原地（输入框还没清，草稿保留）
     let tplPick = { template: "", grant: null };
@@ -902,19 +740,37 @@ async function openSplitPane(sid, title) {
       paneNotice(pane, `这一栏生效的模型「${pane.model.name}」不支持图片输入，请先在栏上换成多模态模型`);
       return;
     }
+    const steerThisTurn = !!(pane.running && interactionMode === "steer");
+    const wasRunning = !!pane.running;
     input.value = "";
     autoGrowInput(input);
     clearPendingImages(pane);
     clearPendingRefs(pane);
     hideInputMenu();
     if (refFace === pane) closeRefMenu();
-    pane.running = true;
-    paintSplitHead(pane);
-    withTab(pane, () => addUser(text, images, refs));
+    let queuedEntry = null;
+    if (wasRunning && !steerThisTurn) {
+      queuedEntry = {
+        id: "q" + (++_queueEntrySeq),
+        text, images, refs,
+      };
+      pane._queuedTurns.push(queuedEntry);
+      renderQueueDock(pane);
+    } else {
+      withTab(pane, () => {
+        addUser(text, images, refs, { steered: steerThisTurn });
+        attachMsgOps(pane.logEl.lastElementChild, pane, "user", () => text);
+      });
+    }
+    if (!wasRunning) {
+      pane.running = true;
+      paintSplitHead(pane);
+    }
     const params = { text, session_id: sid };
     if (images.length) params.images = images;
     if (refs.length) params.refs = refs;
     if (pane.planMode) params.plan_mode = true;
+    if (steerThisTurn) params.steer = true;
     if (tplPick.template) {
       params.template = tplPick.template;
       if (tplPick.grant) params.grant = tplPick.grant;
@@ -934,29 +790,39 @@ async function openSplitPane(sid, title) {
     pane.rtOn = pane.teamOn = pane.advOn = false;
     pane.template = "";
     syncSplitBarToggles(pane);
+    if (!steerThisTurn) {
+      pane._lastTurnRequest = { text, images, refs, params: { ...params } };
+    }
     try {
       const r = await request("chat.send", params);
+      if (r && r.cancelled_queued) {
+        if (queuedEntry) dropQueuedEntry(pane, queuedEntry.id);
+        return;
+      }
+      // 若本轮等待结束且下一排队轮已抢先在 log 中渲染出 user 气泡，把产物插在它前面
+      const beforeAnchor = pane._nextTurnFirstNode || null;
       // 上下文徽标以本列发送响应为准：回包 session_id 与列会话一致才落
       if (r && (!r.session_id || r.session_id === sid)) {
         paintSplitCtx(pane, r.context_tokens, r.context_limit);
         if (r.context_detail) setContextDetail(r.context_detail, pane);
         // 列内改了文件也要有「撤销本轮改动」条（主栏 send 同款）；检查点条
         // 画进本列日志，回包对不上会话就不落
-        if (r.checkpoint) addCheckpointBar(r.checkpoint, pane);
+        if (r.checkpoint) addCheckpointBar(r.checkpoint, pane, beforeAnchor);
         // 列内规划轮同样给「按此计划执行」（addPlanActions 按列分派回这一栏）
         if (r.plan_mode && (pane.lastAssistantText || "").trim()) {
-          addPlanActions(pane.lastAssistantText, pane);
+          addPlanActions(pane.lastAssistantText, pane, beforeAnchor);
         }
+        if (pane._nextTurnFirstNode === beforeAnchor) pane._nextTurnFirstNode = null;
       }
+      if (!steerThisTurn) promoteNextQueuedTurn(pane);
     } catch (e) {
-      pane.running = false;
+      if (queuedEntry) dropQueuedEntry(pane, queuedEntry.id);
+      if (!pane._queuedTurns.length) pane.running = false;
       paintSplitHead(pane);
       paneNotice(pane, "发送失败: " + e.message);
     } finally {
-      // 兜底复位：事件路由异常时列的运行态不能永久卡死（蓝点常亮 + 输入锁死）。
-      // 正常路径轮末 queue_updated(pending=0) 已复位，这里是双保险
-      if (splitPanes.includes(pane) && pane.running) {
-        pane.running = false;
+      if (splitPanes.includes(pane) && pane.running && !pane._queuedTurns.length) {
+        // 以 queue_updated 为主，这里只在非排队空闲时兜底复位
         paintSplitHead(pane);
       }
     }
@@ -1292,7 +1158,68 @@ async function pickSplitModel(pane, anchor) {
   });
 }
 
-// 分屏列头状态：运行中蓝点 + 等确认金标
+// 分屏列内确认条：点选允许/拒绝不需离开分屏，列头 🔒 仍保留一键升到主栏
+function syncSplitPermBar(pane) {
+  if (!pane || !pane.el) return;
+  const bar = pane.el.querySelector(".split-perm-bar");
+  if (!bar) return;
+  if (!pane.needsPerm || !pane.permData) {
+    bar.hidden = true;
+    bar.replaceChildren();
+    return;
+  }
+  const d = pane.permData;
+  bar.replaceChildren();
+  const head = document.createElement("div");
+  head.className = "split-perm-head";
+  const toolSpan = document.createElement("span");
+  toolSpan.className = "split-perm-tool";
+  toolSpan.textContent = `🔒 ${d.tool_name || "操作"} · ${SAFETY_LABELS[d.safety] || d.safety || "需确认"}`;
+  head.appendChild(toolSpan);
+  const detail = document.createElement("div");
+  detail.className = "split-perm-detail";
+  detail.textContent = d.note || d.detail || d.scope || (d.input ? JSON.stringify(d.input) : "");
+  const actions = document.createElement("div");
+  actions.className = "split-perm-actions";
+  const choices = [
+    { key: "once", label: "允许这一次", cls: "btn-primary" },
+    { key: "session", label: "本会话总是允许", cls: "btn-ghost" },
+    { key: "deny", label: "拒绝", cls: "btn-ghost danger" },
+  ];
+  choices.forEach((ch) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = ch.cls;
+    b.textContent = ch.label;
+    b.onclick = (e) => {
+      e.stopPropagation();
+      const allBtns = actions.querySelectorAll("button");
+      allBtns.forEach((x) => { x.disabled = true; });
+      b.textContent = "已提交…";
+      request("permission.respond", { request_id: d.request_id, decision: ch.key })
+        .then((res) => {
+          if (res && res.delivered === false) {
+            pane.needsPerm = false;
+            pane.permData = null;
+            paintSplitHead(pane);
+            paneNotice(pane, "该权限请求已失效：对应的轮次已停止。");
+          }
+        })
+        .catch((err) => {
+          allBtns.forEach((x, idx) => {
+            x.disabled = false;
+            x.textContent = choices[idx].label;
+          });
+          paneNotice(pane, "提交确认失败：" + err.message);
+        });
+    };
+    actions.appendChild(b);
+  });
+  bar.append(head, detail, actions);
+  bar.hidden = false;
+}
+
+// 分屏列头状态：运行中蓝点 + 等确认金标 + 停止键与内联确认条
 function paintSplitHead(pane) {
   const head = pane.el.querySelector(".split-head");
   let dot = head.querySelector(".split-run");
@@ -1303,6 +1230,23 @@ function paintSplitHead(pane) {
     head.insertBefore(dot, head.querySelector(".split-title"));
   } else if (!pane.running && dot) {
     dot.remove();
+  }
+  const stopBtn = pane.el.querySelector(".split-stop");
+  if (stopBtn) {
+    stopBtn.hidden = !pane.running;
+    if (!pane.running) {
+      stopBtn.disabled = false;
+      stopBtn.textContent = "⏹ 停止";
+    }
+  }
+  const sendBtn = pane.el.querySelector(".split-send");
+  if (sendBtn) {
+    const txtEl = sendBtn.querySelector(".send-txt");
+    const steering = !!pane.running && interactionMode === "steer";
+    if (txtEl) txtEl.textContent = pane.running ? (steering ? "引导" : "排队") : "发送";
+    sendBtn.title = steering
+      ? "运行中：点击把这条补进当前这一轮（Enter）"
+      : (pane.running ? "运行中：点击排队追加一条消息（Enter）" : "发送（Enter）");
   }
   let lock = head.querySelector(".split-perm");
   if (pane.needsPerm && !lock) {
@@ -1334,6 +1278,7 @@ function paintSplitHead(pane) {
   } else if (!pane.needsPerm && lock) {
     lock.remove();
   }
+  syncSplitPermBar(pane);
 }
 
 // 焦点态（主栏与各列统一）：最近点击的「面」正常显示，其余一律降饱和变灰——
@@ -1362,8 +1307,12 @@ function closeSplitPane(pane, opts = {}) {
   if (refFace === pane) closeRefMenu();
   if (menuFace === pane) hideInputMenu();
   if (ctxPopFace === pane) closeCtxPop(true);
+  if (selQuoteFace === pane) { selQuoteFace = null; hideSelQuoteBtn(); }
   // 模型菜单从这一栏的徽章开出：列关了就把菜单一起收掉，别留一个悬空的浮层
   if (modelMenuAnchor && pane.el.contains(modelMenuAnchor)) hideModelMenu();
+  if (Array.isArray(pane._queuedTurns)) pane._queuedTurns.length = 0;
+  pane._nextTurnFirstNode = null;
+  pane._awaitingQueuedPromote = false;
   // 正在录音且录的就是这一栏：列都要没了，录音必须收尾并丢弃，
   // 否则录音计时器与麦克风轨道继续挂着、转写文本还会往已摘除的输入框写
   if (voiceFace === pane) voiceReset();
@@ -1844,15 +1793,289 @@ let permRequest = null;
 // 展示后补一次贴底、收起后落 hidden 都按它等一拍
 const PERM_ANIM_MS = 180;
 let permHideTimer = null;
-let usageIn = 0, usageOut = 0;
+let usageIn = 0, usageOut = 0, _queueEntrySeq = 0;
 
-function renderUsage() {
-  if (usageIn || usageOut) {
-    const el = document.getElementById("usage");
+function renderUsage(tab) {
+  const t = tab || activeTab;
+  if (t && t !== activeTab) return;
+  const uIn = t ? (t.usageIn || 0) : usageIn;
+  const uOut = t ? (t.usageOut || 0) : usageOut;
+  const el = document.getElementById("usage");
+  if (!el) return;
+  if (uIn || uOut) {
     el.textContent =
-      `tokens ↑${usageIn.toLocaleString()} ↓${usageOut.toLocaleString()}`;
+      `tokens ↑${uIn.toLocaleString()} ↓${uOut.toLocaleString()}`;
     el.title =
-      `本会话累计消耗 tokens：↑ 输入 ${usageIn.toLocaleString()} / ↓ 输出 ${usageOut.toLocaleString()}（全部会话的统计见 设置  用量）`;
+      `本会话累计消耗 tokens：↑ 输入 ${uIn.toLocaleString()} / ↓ 输出 ${uOut.toLocaleString()}（全部会话的统计见 设置  用量）`;
+  } else {
+    el.textContent = "";
+    el.title = "";
+  }
+}
+
+// 结构化错误卡：诊断标题 + 原因 + 建议 + 一键重试/打开设置/压缩快捷动作
+function buildErrorCard(data, tab) {
+  const d = document.createElement("div");
+  d.className = "msg error";
+  const md = document.createElement("div");
+  md.className = "md";
+  const head = document.createElement("div");
+  head.className = "err-head";
+  head.textContent = "⚠ " + (data.diag_title || "对话出错");
+  md.appendChild(head);
+  const body = document.createElement("div");
+  body.className = "err-msg";
+  body.textContent = String(data.message || "未知错误");
+  md.appendChild(body);
+  if (data.diag_advice) {
+    const advice = document.createElement("div");
+    advice.className = "err-advice";
+    advice.textContent = String(data.diag_advice);
+    md.appendChild(advice);
+  }
+  const actions = document.createElement("div");
+  actions.className = "err-actions";
+  const t = tab || activeTab;
+  if (t && t._lastTurnRequest && !t.readonly) {
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "btn-ghost";
+    retryBtn.textContent = "↻ 重试上一轮";
+    retryBtn.onclick = () => retryTabTurn(t, d);
+    actions.appendChild(retryBtn);
+  }
+  const cat = String(data.category || "");
+  if (["auth", "balance", "model_missing", "invalid_request", "network"].includes(cat)) {
+    const cfgBtn = document.createElement("button");
+    cfgBtn.type = "button";
+    cfgBtn.className = "btn-ghost";
+    cfgBtn.textContent = "⚙ 打开模型服务";
+    cfgBtn.onclick = () => openSettings("providers");
+    actions.appendChild(cfgBtn);
+  } else if (cat === "context_overflow" && t && t.sid) {
+    const cmpBtn = document.createElement("button");
+    cmpBtn.type = "button";
+    cmpBtn.className = "btn-ghost";
+    cmpBtn.textContent = "🗜 立即压缩上下文";
+    cmpBtn.onclick = () => {
+      const face = splitPanes.includes(t) ? t : null;
+      execSlash("/compact", face);
+    };
+    actions.appendChild(cmpBtn);
+  }
+  if (actions.childElementCount) md.appendChild(actions);
+  d.appendChild(md);
+  return d;
+}
+
+async function retryTabTurn(tab, errCard) {
+  if (!tab || !tab._lastTurnRequest) return;
+  if (tab.running) {
+    const msg = "这一栏还在运行，等当前轮结束后再重试";
+    if (splitPanes.includes(tab)) paneNotice(tab, msg); else addNotice(msg);
+    return;
+  }
+  const req = tab._lastTurnRequest;
+  const isSplit = splitPanes.includes(tab);
+  if (errCard && errCard.isConnected) errCard.remove();
+  let useRegen = false;
+  if (tab.sid) {
+    try {
+      await request("session.truncate", { id: tab.sid, mode: "regen" });
+      useRegen = true;
+    } catch (e) {
+      useRegen = false;
+    }
+  }
+  const params = {
+    ...(req.params || {}),
+    session_id: tab.sid || undefined,
+    regenerate: useRegen || undefined,
+    text: useRegen ? "" : req.text,
+  };
+  if (useRegen) delete params.images;
+  if (isSplit) {
+    tab.running = true;
+    paintSplitHead(tab);
+  } else {
+    if (!tab.logEl.querySelector(".msg.user") && !useRegen) {
+      withTab(tab, () => {
+        addUser(req.text, req.images, req.refs);
+        attachMsgOps(tab.logEl.lastElementChild, tab, "user", () => req.text);
+      });
+    }
+    setRunning(true, tab);
+  }
+  try {
+    const r = await request("chat.send", params);
+    const beforeAnchor = tab._nextTurnFirstNode || null;
+    if (r) {
+      if (isSplit) {
+        paintSplitCtx(tab, r.context_tokens, r.context_limit);
+        if (r.context_detail) setContextDetail(r.context_detail, tab);
+      } else {
+        if (r.context_tokens != null) setContextUsage(r.context_tokens || 0, r.context_limit || 0, tab);
+        if (r.context_detail) setContextDetail(r.context_detail, tab);
+      }
+      if (r.adversarial && r.adversarial_seq) advAttachTransfer(tab, r.adversarial, r.adversarial_seq);
+      if (r.team && r.team.team) applyTeamMeta(tab, r.team.team);
+      if (r.plan_mode && (tab.lastAssistantText || "").trim()) addPlanActions(tab.lastAssistantText, tab, beforeAnchor);
+      if (r.checkpoint) addCheckpointBar(r.checkpoint, tab, beforeAnchor);
+      if (tab._nextTurnFirstNode === beforeAnchor) tab._nextTurnFirstNode = null;
+    }
+  } catch (e) {
+    if (isSplit) {
+      tab.running = false;
+      paintSplitHead(tab);
+      paneNotice(tab, "重试失败: " + e.message);
+    } else {
+      addNotice("重试失败: " + e.message);
+      finishEta(tab);
+      setRunning(false, tab);
+    }
+  }
+}
+
+// 对话内「上下文已压缩」分界线（支持展开查看摘要）
+function buildCompactionDivider(c) {
+  const wrap = document.createElement("div");
+  wrap.className = "compaction-divider";
+  const bar = document.createElement("div");
+  bar.className = "compaction-line";
+  const txt = document.createElement("span");
+  const bm = c.before_messages || 0, am = c.after_messages || 0;
+  const sc = c.summary_chars || (c.summary ? c.summary.length : 0);
+  txt.textContent = bm || am
+    ? `🗜 上下文已压缩（${bm} → ${am} 条消息${sc ? `，摘要 ${sc} 字` : ""}）`
+    : `🗜 以上历史已压缩为摘要${sc ? `（${sc} 字）` : ""}`;
+  bar.appendChild(txt);
+  let bodyEl = null;
+  if (c.summary) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "compaction-toggle";
+    toggle.textContent = "查看摘要";
+    bodyEl = document.createElement("div");
+    bodyEl.className = "compaction-summary-body hidden";
+    bodyEl.textContent = String(c.summary);
+    toggle.onclick = () => {
+      const hidden = bodyEl.classList.toggle("hidden");
+      toggle.textContent = hidden ? "查看摘要" : "收起摘要";
+    };
+    bar.appendChild(toggle);
+  }
+  wrap.appendChild(bar);
+  if (bodyEl) wrap.appendChild(bodyEl);
+  return wrap;
+}
+
+// 待发排队区（composer 上方 dock）：未轮到执行的排队消息不提前插进日志底部
+function dockElForTab(tab) {
+  if (!tab) return null;
+  if (splitPanes.includes(tab)) return tab.el ? tab.el.querySelector(".split-queue-dock") : null;
+  return tab === activeTab ? document.getElementById("queue-dock") : null;
+}
+
+function renderQueueDock(tab) {
+  const t = tab || activeTab;
+  const dock = dockElForTab(t);
+  if (!dock) return;
+  const list = (t && Array.isArray(t._queuedTurns)) ? t._queuedTurns : [];
+  if (!list.length) {
+    dock.replaceChildren();
+    dock.classList.add("hidden");
+    return;
+  }
+  dock.replaceChildren();
+  const title = document.createElement("div");
+  title.className = "queue-dock-title";
+  title.textContent = `⏳ 待执行队列 (${list.length}) — 当前轮结束后按序自动发送`;
+  dock.appendChild(title);
+  list.forEach((entry, idx) => {
+    const row = document.createElement("div");
+    row.className = "queue-dock-item";
+    const num = document.createElement("span");
+    num.className = "queue-dock-idx";
+    num.textContent = `#${idx + 1}`;
+    const preview = document.createElement("span");
+    preview.className = "queue-dock-text";
+    const summaryText = (entry.text || "").replace(/\s+/g, " ").trim()
+      || (entry.images && entry.images.length ? `[${entry.images.length} 张图片]` : "(空消息)");
+    preview.textContent = summaryText;
+    preview.title = entry.text || summaryText;
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "queue-dock-cancel";
+    cancelBtn.textContent = "✕ 取消";
+    cancelBtn.title = "从队列移除；若当前输入框为空，文字会退回输入框";
+    cancelBtn.onclick = () => cancelQueuedEntry(t, entry, cancelBtn);
+    row.append(num, preview, cancelBtn);
+    dock.appendChild(row);
+  });
+  dock.classList.remove("hidden");
+}
+
+async function cancelQueuedEntry(tab, entry, btn) {
+  if (!tab || !entry) return;
+  const idx = Array.isArray(tab._queuedTurns) ? tab._queuedTurns.indexOf(entry) : -1;
+  if (idx < 0) return;
+  if (btn) { btn.disabled = true; btn.textContent = "取消中…"; }
+  try {
+    const r = await request("chat.cancel_queued", {
+      session_id: tab.sid || undefined,
+      index: idx,
+    });
+    if (r && r.cancelled) {
+      dropQueuedEntry(tab, entry.id);
+      const isSplit = splitPanes.includes(tab);
+      const targetInput = isSplit ? (tab.el && tab.el.querySelector(".split-input")) : (tab === activeTab ? inputEl : null);
+      if (targetInput && !targetInput.value.trim() && entry.text) {
+        targetInput.value = entry.text;
+        autoGrowInput(targetInput);
+        targetInput.focus();
+      }
+    } else {
+      const msg = "该消息已开始执行，无法取消排队";
+      if (splitPanes.includes(tab)) paneNotice(tab, msg); else addNotice(msg);
+      if (btn) { btn.disabled = false; btn.textContent = "✕ 取消"; }
+    }
+  } catch (e) {
+    if (btn) { btn.disabled = false; btn.textContent = "✕ 取消"; }
+    const msg = "取消排队失败: " + e.message;
+    if (splitPanes.includes(tab)) paneNotice(tab, msg); else addNotice(msg);
+  }
+}
+
+function dropQueuedEntry(tab, entryId) {
+  if (!tab || !Array.isArray(tab._queuedTurns)) return;
+  const i = tab._queuedTurns.findIndex((x) => x.id === entryId);
+  if (i >= 0) tab._queuedTurns.splice(i, 1);
+  renderQueueDock(tab);
+}
+
+function promoteNextQueuedTurn(tab) {
+  if (!tab || !Array.isArray(tab._queuedTurns) || !tab._queuedTurns.length) {
+    if (tab) tab._awaitingQueuedPromote = false;
+    return null;
+  }
+  const entry = tab._queuedTurns.shift();
+  tab._awaitingQueuedPromote = false;
+  renderQueueDock(tab);
+  let inserted = null;
+  withTab(tab, () => {
+    const sendLog = curLog();
+    if (sendLog && sendLog._followBottom) sendLog._followBottom = true;
+    addUser(entry.text, entry.images, entry.refs);
+    inserted = sendLog ? sendLog.lastElementChild : null;
+    if (inserted) attachMsgOps(inserted, tab, "user", () => entry.text);
+  });
+  tab._nextTurnFirstNode = inserted;
+  return entry;
+}
+
+function promoteIfQueuedTurnReady(tab) {
+  if (tab && tab._awaitingQueuedPromote && Array.isArray(tab._queuedTurns) && tab._queuedTurns.length) {
+    promoteNextQueuedTurn(tab);
   }
 }
 
@@ -2307,41 +2530,37 @@ async function resumeEventStreams() {
     // 那一轮可能还在跑（界面已解锁但事件还欠着），同样要补
     (t) => t && t.sid && (t.running || t.interrupted) && t.lastSeq
   );
-  for (const t of tabs) {
+  await Promise.all(tabs.map(async (t) => {
     t.replayBuf = [];
     let gotFinished = false;
     try {
-      // 上限 ~7.5 分钟：单轮最长也就这个量级，超时后交给历史重载兜底
-      for (let attempt = 0; attempt < 300 && !gotFinished; attempt++) {
-        t.replaying = true;
-        let r = null;
-        try {
-          r = await request("events.replay", {
-            session_id: t.sid, after_seq: t.lastSeq,
-          });
-        } finally {
-          if (!r) t.replaying = false;
-        }
-        if (r.gap) {
-          t.replaying = false;
-          addNotice("断线期间的消息超出补发范围，正在重新加载会话内容");
-          const info = await request("session.resume", { id: t.sid });
-          renderHistory(t, info.messages || [], info.messages_offset);
-          t.lastSeq = r.latest_seq || t.lastSeq;
-          break;
-        }
-        for (const ev of r.events || []) {
-          if (typeof ev.ev_seq === "number" && ev.ev_seq <= t.lastSeq) continue;
-          handleEvent(ev.kind, ev);
-          if (ev.kind === AP_EVENTS.TURN_FINISHED) gotFinished = true;
-        }
-        // 补帧期间的实时帧排在本批之后（seq 更大），先放缓冲再解锁
-        if (flushReplayBuf(t)) gotFinished = true;
+      t.replaying = true;
+      const r = await request("events.replay", {
+        session_id: t.sid, after_seq: t.lastSeq, subscribe: true,
+      });
+      if (r.gap) {
         t.replaying = false;
-        if (gotFinished) break;
-        // 旧连接的帧不会推到新连接：轮次没结束就按水位续拉
-        await new Promise((res) => setTimeout(res, 1500));
-        if (!chatTabs.includes(t) && !splitPanes.includes(t)) break;
+        addNotice("断线期间的消息超出补发范围，正在重新加载会话内容");
+        const info = await request("session.resume", { id: t.sid });
+        renderHistory(t, info.messages || [], info.messages_offset, info.compactions);
+        t.lastSeq = r.latest_seq || t.lastSeq;
+        setRunning(!!r.running, t);
+        return;
+      }
+      for (const ev of r.events || []) {
+        if (typeof ev.ev_seq === "number" && ev.ev_seq <= t.lastSeq) continue;
+        handleEvent(ev.kind, ev);
+        if (ev.kind === AP_EVENTS.TURN_FINISHED) gotFinished = true;
+      }
+      // 补帧期间订阅推送过来的实时帧排在本批之后（seq 更大），先放缓冲再解锁
+      if (flushReplayBuf(t)) gotFinished = true;
+      t.replaying = false;
+      if (r.running === false && !gotFinished) {
+        const info = await request("session.resume", { id: t.sid });
+        renderHistory(t, info.messages || [], info.messages_offset, info.compactions);
+        setRunning(false, t);
+      } else if (r.running) {
+        setRunning(true, t);
       }
     } catch (e) {
       // 会话已删 / 再次断线：静默降级，下一次重连还会再试
@@ -2350,7 +2569,7 @@ async function resumeEventStreams() {
       t.interrupted = false;
       t.replayBuf = [];
     }
-  }
+  }));
 }
 
 function handleEvent(kind, data) {
@@ -2414,6 +2633,15 @@ function handleEvent(kind, data) {
   // 断线补帧的水位：每个标签记已消费到的最大 seq（补帧按它续传并去重）
   if (routeTab && data && typeof data.ev_seq === "number") {
     if (!routeTab.lastSeq || data.ev_seq > routeTab.lastSeq) routeTab.lastSeq = data.ev_seq;
+  }
+  // 上一轮刚结束且有排队消息：新轮第一条实质事件到达时把队首晋升进日志流
+  if (routeTab && routeTab._awaitingQueuedPromote && (
+    kind === AP_EVENTS.TASK_ESTIMATE || kind === AP_EVENTS.THINKING_DELTA ||
+    kind === AP_EVENTS.TEXT_DELTA || kind === AP_EVENTS.TOOL_CALL_STARTED ||
+    kind === AP_EVENTS.ROUNDTABLE_STARTED || kind === AP_EVENTS.TEAM_STARTED ||
+    kind === AP_EVENTS.ADVERSARIAL_STARTED || kind === AP_EVENTS.ERROR
+  )) {
+    promoteIfQueuedTurnReady(routeTab);
   }
   switch (kind) {
     case AP_EVENTS.THINKING_DELTA: appendThinking(data.text); break;
@@ -2524,11 +2752,18 @@ function handleEvent(kind, data) {
       }
       break;
     }
-    case AP_EVENTS.USAGE:
-      usageIn += data.input_tokens || 0;
-      usageOut += data.output_tokens || 0;
-      renderUsage();
+    case AP_EVENTS.USAGE: {
+      const uTab = routeTab || activeTab;
+      if (uTab) {
+        uTab.usageIn = (uTab.usageIn || 0) + (data.input_tokens || 0);
+        uTab.usageOut = (uTab.usageOut || 0) + (data.output_tokens || 0);
+      } else {
+        usageIn += data.input_tokens || 0;
+        usageOut += data.output_tokens || 0;
+      }
+      renderUsage(uTab);
       break;
+    }
     case AP_EVENTS.TODO_UPDATED: {
       renderTodoPanel(data.items);
       const t = curTab();
@@ -2671,14 +2906,28 @@ function handleEvent(kind, data) {
       if (rightViewVisible("map")) loadMemoryMap();
       break;
     }
-    case AP_EVENTS.COMPACTION:
-      addNotice(`🗜 上下文压缩：${data.before_messages} → ${data.after_messages} 条消息`);
+    case AP_EVENTS.COMPACTION: {
+      const cTab = curTab();
+      if (cTab) {
+        if (!Array.isArray(cTab._compactions)) cTab._compactions = [];
+        cTab._compactions.push({
+          before_messages: data.before_messages || 0,
+          after_messages: data.after_messages || 0,
+          summary_chars: data.summary_chars || 0,
+          covered_through_seq: data.covered_through_seq || 0,
+          summary: data.summary || "",
+        });
+      }
+      const cLog = curLog();
+      dropEmptyHint(cLog);
+      cLog.appendChild(buildCompactionDivider(data));
+      scrollLog();
       break;
+    }
     case AP_EVENTS.ERROR: {
+      const errTab = curTab();
       finishAssistant();
-      const d = document.createElement("div");
-      d.className = "msg error";
-      d.innerHTML = `<div class="md"><p>✗ ${escapeHtml(data.message)}</p></div>`;
+      const d = buildErrorCard(data, errTab);
       curLog().appendChild(d);
       scrollLog();
       break;
@@ -2686,6 +2935,13 @@ function handleEvent(kind, data) {
     case AP_EVENTS.QUEUE_UPDATED:
       // 每轮结束都会推；pending>0 = 还有排队轮（含刚接棒的）在跑，保持运行态
       setRunning((data.pending || 0) > 0, routeTab);
+      if (data.pending > 0 && routeTab && routeTab._stopRequested) {
+        finishStoppedTurn(routeTab);
+        routeTab._stopRequested = false;
+        if (Array.isArray(routeTab._queuedTurns) && routeTab._queuedTurns.length) {
+          routeTab._awaitingQueuedPromote = true;
+        }
+      }
       if (!(data.pending > 0)) {
         // 被「停止」的那一轮在这里收尾：取消路径没有 turn_finished /
         // assistant_message，流式气泡得按落库口径就地定稿（见 finishStoppedTurn），
@@ -2694,6 +2950,10 @@ function handleEvent(kind, data) {
         let stoppedNow = false;
         for (const tab of [...chatTabs, ...splitPanes]) {
           if (tab._stopRequested) { stoppedNow = true; finishStoppedTurn(tab); }
+        }
+        if (routeTab) {
+          routeTab._awaitingQueuedPromote = false;
+          routeTab._nextTurnFirstNode = null;
         }
         finishEta(routeTab); // 预估条定格（错误/中断路径没有 turn_finished，这里兜底）
         const doneTab = routeTab;
@@ -2752,6 +3012,9 @@ function handleEvent(kind, data) {
         const users = routeTab.logEl.querySelectorAll(".msg.user:not([data-seq])");
         const last = users[users.length - 1];
         if (last) attachMsgOps(last, routeTab, "user");
+      }
+      if (routeTab && Array.isArray(routeTab._queuedTurns) && routeTab._queuedTurns.length) {
+        routeTab._awaitingQueuedPromote = true;
       }
       break; // 通知在 queue_updated（pending=0，队列清空）时发，避免多轮排队连响
     }
@@ -4468,7 +4731,8 @@ async function applyWorkspaceData({ snap, sessions, projects, snippets }) {
     }
     openTabForSession(snap.session.id, snap.session.title,
                       { withMessages: snap.session.messages || [],
-                        messagesOffset: snap.session.messages_offset });
+                        messagesOffset: snap.session.messages_offset,
+                        compactions: snap.session.compactions || [] });
   } else {
     startNewTab(false); // 启动无可恢复会话：只开空标签，不落库（发首条消息时才建）
   }
@@ -4747,6 +5011,10 @@ function renderCoopMenuItems(menu) {
   if (typeof collabTemplateSection === "function") {
     menu.appendChild(collabTemplateSection(menu, closeMenu));
   }
+  const singleTip = document.createElement("div");
+  singleTip.className = "rt-menu-tip coop-single-tip";
+  singleTip.textContent = "只配了一个模型服务也能按不同人设运行圆桌、团队与对抗。";
+  menu.appendChild(singleTip);
 }
 
 // 设置弹层贴在协作菜单右侧放出（放不下换到左侧）；确定后连协作菜单一起收起
@@ -6129,7 +6397,11 @@ async function send() {
   // 上面的 await（模板预检 / 建会话）期间用户可能切走标签：输入区与气泡都按发起时
   // 的 tab 落地。旧写法直接读 input / curLog() / activeTab——切走后会把「另一个会话
   // 刚打的草稿」清掉、把气泡塞进别人的日志，用户看到的就是「第一句话被吞了」。
+  const wasRunning = !!(tab && tab.running);
   const steerThisTurn = !!(tab && tab.running && interactionMode === "steer");
+  const queuedEntry = (wasRunning && !steerThisTurn && tab)
+    ? { id: "q" + (++_queueEntrySeq), text, images, refs }
+    : null;
   if (activeTab === tab) {
     input.value = "";
     autoGrowInput();
@@ -6144,22 +6416,19 @@ async function send() {
     st.refs = [];
   }
   const placeSent = () => {
+    // 运行中排队：不再提前插进日志底部（避免把后续消息和当前轮回答混排），改为进底部排队区
+    if (queuedEntry && tab) {
+      if (!Array.isArray(tab._queuedTurns)) tab._queuedTurns = [];
+      tab._queuedTurns.push(queuedEntry);
+      renderQueueDock(tab);
+      return;
+    }
     // 用户主动发送：无论翻到哪儿都回到底部看自己的消息（并恢复自动跟随）
     const sendLog = curLog();
     if (sendLog) sendLog._followBottom = true;
-    addUser(text, images, refs);
+    addUser(text, images, refs, { steered: steerThisTurn });
     // 实时用户消息也挂操作（复制/编辑）；seq 未知，编辑走「最后一条用户消息」的后端兜底
     attachMsgOps(curLog().lastElementChild, tab, "user", () => text);
-    if (tab && tab.running) {
-      pendingTurns += 1;
-      const chip = document.createElement("div");
-      chip.className = "queue-chip";
-      chip.textContent = steerThisTurn
-        ? "🎯 已补进当前这一轮，引导正在进行的回答"
-        : "⏳ 已排队（当前轮结束后自动执行）";
-      curLog().appendChild(chip);
-      scrollLog();
-    }
   };
   if (tab) withTab(tab, placeSent);
   else placeSent();
@@ -6192,7 +6461,7 @@ async function send() {
     // 模板轮一律不发这两个：模板自带 limits，且模板轮的 chair_answers 恒为 false
     // （主席只做融合，不额外出草稿——否则调用数会超出模板预算）
     const tplThisTurn = collabSel.template || "";
-    const r = await request("chat.send", {
+    const sendParams = {
       text,
       session_id: tab.sid || undefined,
       wants_title: tab.firstSend === true,
@@ -6219,7 +6488,16 @@ async function send() {
       chair_answers: rtThisTurn && !tplThisTurn ? rtChair : undefined,
       images: images.length ? images : undefined,
       refs: refs.length ? refs : undefined,
-    });
+    };
+    if (tab && !steerThisTurn) {
+      tab._lastTurnRequest = { text, images, refs, params: { ...sendParams } };
+    }
+    const r = await request("chat.send", sendParams);
+    if (r && r.cancelled_queued) {
+      if (queuedEntry && tab) dropQueuedEntry(tab, queuedEntry.id);
+      return;
+    }
+    const beforeAnchor = tab ? (tab._nextTurnFirstNode || null) : null;
     // 引导响应是即时的、不带上下文快照：不要把环形仪表清零
     if (r.context_tokens != null) {
       setContextUsage(r.context_tokens || 0, r.context_limit || 0, tab);
@@ -6243,9 +6521,15 @@ async function send() {
     // 团队轮：返回值带本轮结束时的团队快照（建队/收队/轮次计数在这里对齐；
     // 进行中的消息与工单已由实时事件驱动，upsert 幂等）
     if (r.team && r.team.team) applyTeamMeta(tab, r.team.team);
-    if (r.plan_mode && (tab.lastAssistantText || "").trim()) addPlanActions(tab.lastAssistantText, tab);
-    if (r.checkpoint) addCheckpointBar(r.checkpoint, tab);
+    if (r.plan_mode && (tab.lastAssistantText || "").trim()) addPlanActions(tab.lastAssistantText, tab, beforeAnchor);
+    if (r.checkpoint) {
+      if (beforeAnchor) addCheckpointBar(r.checkpoint, tab, beforeAnchor);
+      else addCheckpointBar(r.checkpoint, tab);
+    }
+    if (tab && tab._nextTurnFirstNode === beforeAnchor) tab._nextTurnFirstNode = null;
+    if (tab && !steerThisTurn) promoteNextQueuedTurn(tab);
   } catch (e) {
+    if (queuedEntry && tab) dropQueuedEntry(tab, queuedEntry.id);
     if (e && e.offline) {
       // 断线不是任务失败：轮次可能还在服务端跑。标记后由重连补帧收口
       // （见 resumeEventStreams），前端不显示「出错」，也不用用户重发。
@@ -6253,11 +6537,14 @@ async function send() {
       // 耗时定格，否则会停在断线那一刻的本地读数（用户看到 2 秒、实际 8 秒）。
       addNotice("连接已断开，正在重连；本轮输出会在重连后自动补齐");
       if (tab) tab.interrupted = true;
+      setRunning(false, tab);
     } else {
       addNotice("出错: " + e.message);
       finishEta(tab);
+      if (!tab || !Array.isArray(tab._queuedTurns) || !tab._queuedTurns.length) {
+        setRunning(false, tab);
+      }
     }
-    setRunning(false, tab);
   }
 }
 
@@ -6602,8 +6889,31 @@ function attachMsgOps(el, tab, kind, getText) {
 }
 
 function attachCodeCopy(el) {
+  el.querySelectorAll(".md .code-block").forEach((blk) => {
+    if (blk.dataset.wired) return;
+    blk.dataset.wired = "1";
+    const copyBtn = blk.querySelector(".code-head .code-copy");
+    if (copyBtn) {
+      copyBtn.onclick = async (e) => {
+        e.stopPropagation();
+        const codeEl = blk.querySelector("pre code") || blk.querySelector("pre");
+        await copyTextToClipboard(codeEl ? codeEl.textContent : "");
+        copyBtn.textContent = "✓";
+        springPop(copyBtn, { from: 0.88 });
+        setTimeout(() => { copyBtn.textContent = "⧉"; }, 2500);
+      };
+    }
+    const foldBtn = blk.querySelector(".code-head .code-fold");
+    if (foldBtn) {
+      foldBtn.onclick = (e) => {
+        e.stopPropagation();
+        const folded = blk.classList.toggle("folded");
+        foldBtn.textContent = folded ? "展开" : "收起";
+      };
+    }
+  });
   el.querySelectorAll(".md pre").forEach((pre) => {
-    if (pre.querySelector(".code-copy")) return;
+    if (pre.closest(".code-block") || pre.querySelector(".code-copy")) return;
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "code-copy";
@@ -6644,7 +6954,7 @@ function historyOffsetOf(payload) {
   return Number.isFinite(off) && off > 0 ? off : 0;
 }
 
-function renderHistory(tab, messages, offset) {
+function renderHistory(tab, messages, offset, compactions) {
   const all = messages || [];
   // 渲染代际：期间又渲染过同一条聊天流（切标签 / 重进会话）时，旧的批处理作废
   const gen = (tab._historyGen = (tab._historyGen || 0) + 1);
@@ -6652,6 +6962,8 @@ function renderHistory(tab, messages, offset) {
   tab.logEl._followBottom = true; // 重进会话从底部看起，跟随标记一并复位
   tab._toolCards = new Map(); // 在途工具卡随流清空，避免持已分离节点
   tab._histProcBox = null; // 历史里的过程框按轮重建（见 histProcBox）
+  tab._compactions = Array.isArray(compactions) ? compactions.slice() : [];
+  tab._renderedCompactions = new Set();
   tab._historyAll = all; // 已加载的窗口（服务端只给了尾部一段）
   // 窗口起点取服务端口径 messages_offset（被截掉多少条；0/缺省 = 没有更早），
   // 不再从数组长度推——服务端只给了最后一段，本地没有「全量」可比。
@@ -6836,17 +7148,41 @@ function paintHistorySlice(tab, messages, start, end) {
           m.thinking_ms, m.duration_ms, m.estimate, m.sources,
         );
         // 中间轮的正文只是过程播报：与实时渲染同一口径，收成时间线里的普通说明、
-        // 搬进过程框，不挂回答气泡与消息操作
+        // 搬进过程框，不挂回答气泡与消息操作；若有历史工具调用，按「思考→说明→工具」
+        // 顺序放进过程框
         if (el && !isFinal) {
           el.classList.add("proc-note");
           const body = tab._histProcBox || histProcBox(tab);
           body.appendChild(el);
           updateProcMeta(body.parentElement);
-        } else if (el) {
+        }
+        if (Array.isArray(m.tool_uses) && m.tool_uses.length) {
+          const prevBox = tab._histProcBox;
+          m.tool_uses.forEach((tu) => appendHistoryToolCard(tu, tab));
+          // 极少见的末尾中断带工具调用：若 final 气泡早于过程框落入，保证气泡落在过程框之后
+          if (isFinal && el && !prevBox && tab._histProcBox && tab._histProcBox.parentElement) {
+            curLog().appendChild(el);
+          }
+        }
+        if (el && isFinal) {
           tab._histProcBox = null; // 最终回答 = 本轮过程结束（框保持收起）
         }
       }
       if (el && m.seq) el.dataset.seq = String(m.seq);
+      // 上下文压缩分界线：落在 covered_through_seq 对应的消息之后
+      if (Array.isArray(tab._compactions) && tab._compactions.length && m.seq) {
+        const nextMsg = messages[i + 1];
+        for (const c of tab._compactions) {
+          const cseq = Number(c && c.covered_through_seq) || 0;
+          if (cseq > 0 && !(tab._renderedCompactions && tab._renderedCompactions.has(cseq))
+              && m.seq <= cseq && (!nextMsg || !nextMsg.seq || nextMsg.seq > cseq)) {
+            if (!tab._renderedCompactions) tab._renderedCompactions = new Set();
+            tab._renderedCompactions.add(cseq);
+            tab._histProcBox = null;
+            curLog().appendChild(buildCompactionDivider(c));
+          }
+        }
+      }
     }
   });
 }
@@ -7014,13 +7350,17 @@ async function restoreCheckpoint(id) {
 // finally 也会把它复位——按 curLog() 落会插进别人的聊天流、点击还触发别栏
 // 的发送；归属面明确的东西必须跟着面板走。落点不是当前可见视图时不调
 // scrollLog（后台内容不抢滚动，scrollLog 也只滚当前视图）。
-function appendToTurnLog(node, tab) {
+function appendToTurnLog(node, tab, beforeNode) {
   const host = (tab && tab.logEl) || curLog();
-  host.appendChild(node);
+  if (beforeNode && beforeNode.parentElement === host) {
+    host.insertBefore(node, beforeNode);
+  } else {
+    host.appendChild(node);
+  }
   if (host === curLog()) scrollLog();
 }
 
-function addCheckpointBar(cp, tab) {
+function addCheckpointBar(cp, tab, beforeNode) {
   const bar = document.createElement("div");
   bar.className = "checkpoint-bar";
   const label = document.createElement("span");
@@ -7060,13 +7400,14 @@ function addCheckpointBar(cp, tab) {
     }
   };
   bar.append(label, files, btn);
-  appendToTurnLog(bar, tab);
+  if (beforeNode) appendToTurnLog(bar, tab, beforeNode);
+  else appendToTurnLog(bar, tab);
 }
 
 // 规划模式结果：在计划下方放「按此计划执行」按钮。
 // tab 按发起面分派：列内规划轮的执行按钮把计划回填这一栏的输入框并发送
 // （模式与输入都是每栏独立的），主栏照旧走全局工具条与主输入框
-function addPlanActions(plan, tab) {
+function addPlanActions(plan, tab, beforeNode) {
   const bar = document.createElement("div");
   bar.className = "msg plan-actions";
   const btn = document.createElement("button");
@@ -7093,7 +7434,8 @@ function addPlanActions(plan, tab) {
   hint.textContent = " 满意就一键交给 Agent 执行；或继续补充需求。";
   bar.appendChild(btn);
   bar.appendChild(hint);
-  appendToTurnLog(bar, tab);
+  if (beforeNode) appendToTurnLog(bar, tab, beforeNode);
+  else appendToTurnLog(bar, tab);
 }
 
 // 停止键从顶栏搬到输入栏的发送键旁（运行中要找的那颗键离手太远）：
@@ -7221,6 +7563,7 @@ function clearPendingRefs(pane) {
 // 在聊天流里选中一段文字后，选区旁浮出「❝ 引用」按钮；点击把选中内容以
 // 「> 」引用块的形式追加进输入框（markdown blockquote，Agent 与气泡都能识别）。
 const QUOTE_MAX_CHARS = 1200;   // 选区引用上限
+let selQuoteFace = null;        // null=主栏，分屏 pane=引用落入该分屏栏
 const selQuoteBtn = document.createElement("button");
 selQuoteBtn.id = "sel-quote-btn";
 selQuoteBtn.type = "button";
@@ -7233,28 +7576,38 @@ selQuoteBtn.addEventListener("mousedown", (e) => e.preventDefault());
 selQuoteBtn.addEventListener("click", () => {
   const sel = window.getSelection();
   const text = sel ? sel.toString() : "";
+  const face = selQuoteFace;
   hideSelQuoteBtn();
   if (!text.trim()) return;
-  appendQuoteToInput(text, QUOTE_MAX_CHARS);
+  appendQuoteToInput(text, QUOTE_MAX_CHARS, face);
   if (sel) sel.removeAllRanges();
 });
 
-function hideSelQuoteBtn() { selQuoteBtn.classList.add("hidden"); }
+function hideSelQuoteBtn() {
+  selQuoteBtn.classList.add("hidden");
+  selQuoteFace = null;
+}
 
-/** 把一段文字转成 markdown 引用块并追加进输入框；超长截断并提示。返回是否写入。 */
-function appendQuoteToInput(text, max = QUOTE_MAX_CHARS) {
+/** 把一段文字转成 markdown 引用块并追加进对应面板的输入框；超长截断并提示。返回是否写入。 */
+function appendQuoteToInput(text, max = QUOTE_MAX_CHARS, face = null) {
   let t = String(text || "").replace(/\u00a0/g, " ").trim();
   if (!t) return false;
   let truncated = false;
   if (t.length > max) { t = t.slice(0, max).trimEnd() + "…"; truncated = true; }
   const block = t.split("\n").map((l) => (l.trim() ? "> " + l.trimEnd() : ">")).join("\n");
-  const cur = inputEl.value;
+  const target = (face && face.el && face.el.isConnected)
+    ? (face.el.querySelector(".split-input") || inputEl)
+    : inputEl;
+  const cur = target.value;
   const sep = !cur ? "" : (cur.endsWith("\n\n") ? "" : (cur.endsWith("\n") ? "\n" : "\n\n"));
-  inputEl.value = cur + sep + block + "\n\n";
-  inputEl.setSelectionRange(inputEl.value.length, inputEl.value.length);
-  autoGrowInput();
-  inputEl.focus();
-  if (truncated) addNotice("引用内容过长，已截断到 " + max + " 字");
+  target.value = cur + sep + block + "\n\n";
+  target.setSelectionRange(target.value.length, target.value.length);
+  autoGrowInput(target);
+  target.focus();
+  if (truncated) {
+    const msg = "引用内容过长，已截断到 " + max + " 字";
+    if (face && splitPanes.includes(face)) paneNotice(face, msg); else addNotice(msg);
+  }
   return true;
 }
 
@@ -7263,10 +7616,20 @@ function maybeShowSelQuoteBtn() {
   if (!sel || sel.isCollapsed || !sel.rangeCount) { hideSelQuoteBtn(); return; }
   const node = sel.anchorNode;
   const el = node && (node.nodeType === 1 ? node : node.parentElement);
-  // 只对聊天流里的助手消息生效（流式中的回复内容还在变，不引用）
-  if (!el || !chatBox.contains(el)) { hideSelQuoteBtn(); return; }
+  // 对话区（主栏或可写分屏列）里的助手消息生效（流式中的回复内容还在变，不引用）
+  let face = null;
+  if (el && chatBox.contains(el)) {
+    face = null;
+  } else if (el) {
+    face = splitPanes.find((p) => p.el && !p.readonly && p.logEl && p.logEl.contains(el)) || undefined;
+    if (!face) { hideSelQuoteBtn(); return; }
+  } else {
+    hideSelQuoteBtn();
+    return;
+  }
   const msg = el.closest ? el.closest(".msg") : null;
-  if (!msg || !msg.classList.contains("assistant") || (activeTab && msg === activeTab.streamingEl)) {
+  const liveStreamEl = face ? face.streamingEl : (activeTab && activeTab.streamingEl);
+  if (!msg || !msg.classList.contains("assistant") || msg === liveStreamEl) {
     hideSelQuoteBtn();
     return;
   }
@@ -7274,6 +7637,7 @@ function maybeShowSelQuoteBtn() {
   if (!text) { hideSelQuoteBtn(); return; }
   const rect = sel.getRangeAt(0).getBoundingClientRect();
   if (!rect || (!rect.width && !rect.height)) { hideSelQuoteBtn(); return; }
+  selQuoteFace = face;
   // 浮层与其它菜单同款：元素带 zoom，物理像素 rect 先除回 uiScale 再定位
   const layoutW = 118;
   const left = Math.min(
@@ -7292,6 +7656,7 @@ document.addEventListener("selectionchange", () => {
 let selQuoteHideTimer = null;
 // 聊天流滚动后选区位置失准：立即收掉，等下一次 selectionchange 再定位
 chatBox.addEventListener("scroll", hideSelQuoteBtn, true);
+if (splitPaneEl) splitPaneEl.addEventListener("scroll", hideSelQuoteBtn, true);
 window.addEventListener("resize", hideSelQuoteBtn);
 
 // 光标前是否有未完成的 &token（& 需在行首或空白后，token 内不含空白与 &）
@@ -7557,15 +7922,54 @@ async function execSlash(cmd, face) {
       break;
     }
     case "/compact": {
-      if (face) { addNotice("/compact 作用于主栏当前会话；要压缩这一栏的上下文，请把会话切到主栏后操作"); break; }
-      if (activeTab && activeTab.running) { addNotice("当前轮还没结束，结束后再压缩。"); break; }
-      const r = await request("chat.compact").catch((e) => { addNotice("压缩失败: " + e.message); return null; });
+      const targetTab = face || activeTab;
+      if (targetTab && targetTab.running) {
+        const msg = "当前轮还没结束，结束后再压缩。";
+        if (face) paneNotice(face, msg); else addNotice(msg);
+        break;
+      }
+      const r = await request("chat.compact", slashSid ? { session_id: slashSid } : {}).catch((e) => {
+        const msg = "压缩失败: " + e.message;
+        if (face) paneNotice(face, msg); else addNotice(msg);
+        return null;
+      });
       if (!r) break;
       if (r.compacted) {
-        addNotice(`🗜 已压缩：${r.before} → ${r.after} 条消息（摘要 ${r.summary_chars} 字符）`);
-        setContextUsage(r.context_tokens, r.context_limit);
-        if (r.context_detail) setContextDetail(r.context_detail);
-      } else addNotice("当前上下文还很短，不需要压缩。");
+        const compEntry = {
+          before_messages: r.before || 0,
+          after_messages: r.after || 0,
+          summary_chars: r.summary_chars || 0,
+          covered_through_seq: r.covered_through_seq || 0,
+          summary: r.summary || "",
+        };
+        if (targetTab) {
+          if (!Array.isArray(targetTab._compactions)) targetTab._compactions = [];
+          targetTab._compactions.push(compEntry);
+        }
+        if (face) {
+          paintSplitCtx(face, r.context_tokens, r.context_limit);
+          if (r.context_detail) setContextDetail(r.context_detail, face);
+          withTab(face, () => {
+            curLog().appendChild(buildCompactionDivider(compEntry));
+            scrollLog();
+          });
+        } else {
+          setContextUsage(r.context_tokens, r.context_limit, targetTab);
+          if (r.context_detail) setContextDetail(r.context_detail, targetTab);
+          if (targetTab) {
+            withTab(targetTab, () => {
+              curLog().appendChild(buildCompactionDivider(compEntry));
+              scrollLog();
+            });
+          } else {
+            curLog().appendChild(buildCompactionDivider(compEntry));
+            scrollLog();
+          }
+        }
+      } else {
+        const msg = "当前上下文还很短，不需要压缩。";
+        if (face) paneNotice(face, msg); else addNotice(msg);
+      }
       break;
     }
     case "/model":
@@ -13326,13 +13730,24 @@ document.getElementById("chat").addEventListener("click", () => {
   }
 });
 
-connect();
-boot();
-// 必须在 connect() 之后：ws 尚未创建时 request() 会抛错（被 catch 吞掉、偏好悄悄不生效）
-initUiPrefs();
-// 提示词片段在 ~ 菜单与 /自定义命令里都要用：启动即拉一次（设置页再拉是
-// 为了编辑后的最新列表）。失败静默，菜单仍有内置示例兜底。
-if (typeof loadSnippets === "function") loadSnippets();
+// 必须等所有同步 <script>（app-sidebar / app-usage / app-docindex 等）全部执行完再建连启动：
+// 若在 app.js 解析期就发 ui.get / session.boot，本机 WS 在后载脚本还没执行到时就会回包，
+// initUiPrefs 命中 usageChartType 等后载 let 绑定抛 ReferenceError 中断，导致
+// applySidebarView() 等后续恢复全部跳过（侧栏出现经典/分组混排的半截状态）。
+function startApp() {
+  connect();
+  boot();
+  // 必须在 connect() 之后：ws 尚未创建时 request() 会抛错（被 catch 吞掉、偏好悄悄不生效）
+  initUiPrefs();
+  // 提示词片段在 ~ 菜单与 /自定义命令里都要用：启动即拉一次（设置页再拉是
+  // 为了编辑后的最新列表）。失败静默，菜单仍有内置示例兜底。
+  if (typeof loadSnippets === "function") loadSnippets();
+}
+if (document.readyState === "loading") {
+  document.addEventListener("DOMContentLoaded", startApp, { once: true });
+} else {
+  startApp();
+}
 
 // ---------- 分级权限模式：安全执行 / 自动编辑 / 完全访问（对标 Codex / Claude Code 三档） ----------
 // 点击循环切换：安全执行（写入/执行都征询）→ 自动编辑（工作目录内写入放行，命令仍征询）
@@ -13382,18 +13797,19 @@ async function refreshAcceptChip() {
     acceptMode = paintAcceptIcon(btn, r.mode);
   } catch (e) { /* 读不到保持现状（切标签时会再试） */ }
 }
-document.getElementById("accept-switch").onclick = async () => {
-  const order = ["confirm", "accept_edits", "full_access"];
+const ACCEPT_MENU_ITEMS = [
+  { mode: "confirm", label: "安全执行", desc: "每次写入与命令执行都会先征询确认" },
+  { mode: "accept_edits", label: "自动编辑", desc: "工作目录内写入自动放行，目录外与命令仍确认" },
+  { mode: "full_access", label: "完全访问", desc: "写入与命令均不再逐次确认，仅限可信任务", danger: true },
+];
+
+function closeAcceptMenu() {
+  const m = document.getElementById("accept-menu");
+  if (m) m.classList.add("hidden");
+}
+
+async function applyAcceptMode(next) {
   const sid = activeTab && activeTab.sid;
-  let cur = sid ? sessionAcceptCache.get(sid) : acceptMode;
-  if (sid && !cur) {
-    try {
-      const g = await request("session.accept_get", { id: sid });
-      cur = g.mode;
-      sessionAcceptCache.set(sid, cur);
-    } catch (e) { addNotice("读取权限档位失败: " + e.message); return; }
-  }
-  const next = order[(order.indexOf(cur || "confirm") + 1) % order.length];
   try {
     if (sid) {
       const r = await request("session.accept_set", { id: sid, mode: next });
@@ -13408,7 +13824,69 @@ document.getElementById("accept-switch").onclick = async () => {
   } catch (e) {
     addNotice("切换失败: " + e.message);
   }
+}
+
+function renderAcceptMenu(menu, cur) {
+  menu.innerHTML = "";
+  const tip = document.createElement("div");
+  tip.className = "rt-menu-tip";
+  tip.textContent = "权限档位（当前会话独立）：";
+  menu.appendChild(tip);
+  for (const item of ACCEPT_MENU_ITEMS) {
+    const isCur = item.mode === cur;
+    const b = document.createElement("button");
+    b.type = "button";
+    b.setAttribute("role", "menuitemradio");
+    b.setAttribute("aria-checked", isCur ? "true" : "false");
+    b.className = "coop-mode-item accept-mode-item"
+      + (isCur ? " active" : "")
+      + (item.danger ? " danger" : "");
+    b.innerHTML = `<span class="coop-mode-check">${isCur ? "✓" : ""}</span>`
+      + `<span class="coop-mode-body">`
+      + `<span class="coop-mode-label">${escapeHtml(item.label)}</span>`
+      + `<span class="coop-mode-desc">${escapeHtml(item.desc)}</span>`
+      + `</span>`;
+    b.onclick = async () => {
+      closeAcceptMenu();
+      if (item.mode === cur) return;
+      await applyAcceptMode(item.mode);
+    };
+    menu.appendChild(b);
+  }
+}
+
+document.getElementById("accept-switch").onclick = async (e) => {
+  if (e) e.stopPropagation();
+  const menu = document.getElementById("accept-menu");
+  if (!menu) return;
+  if (!menu.classList.contains("hidden")) {
+    closeAcceptMenu();
+    return;
+  }
+  const sid = activeTab && activeTab.sid;
+  let cur = sid ? sessionAcceptCache.get(sid) : acceptMode;
+  if (sid && !cur) {
+    try {
+      const g = await request("session.accept_get", { id: sid });
+      cur = g.mode;
+      sessionAcceptCache.set(sid, cur);
+    } catch (err) { addNotice("读取权限档位失败: " + err.message); return; }
+  }
+  renderAcceptMenu(menu, cur || "confirm");
+  positionRtMenu(menu, "accept-switch");
+  menu.classList.remove("hidden");
 };
+
+document.addEventListener("click", (e) => {
+  const menu = document.getElementById("accept-menu");
+  if (!menu || menu.classList.contains("hidden")) return;
+  if (menu.contains(e.target) || e.target.closest("#accept-switch")) return;
+  closeAcceptMenu();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeAcceptMenu();
+});
 
 // ---------- 添加文件：原生选择框选本机任意文件（含项目外、可多选） ----------
 // 拖拽进窗口只能拿到文件名（浏览器 Drop 事件不给真实路径），项目外的文件连

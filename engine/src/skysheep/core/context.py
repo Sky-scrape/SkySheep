@@ -186,9 +186,16 @@ def _clip_transcript_total(chunks: list[str], budget: int) -> tuple[list[str], i
 
 def estimate_text_tokens(text: str) -> int:
     """按字符类别估算 token 数（CJK 与西文分别折算）。"""
-    cjk = sum(1 for _ in _CJK_RE.finditer(text))
-    other = len(text) - cjk
-    return int(cjk * CJK_TOKENS_PER_CHAR + other / OTHER_CHARS_PER_TOKEN)
+    if not text:
+        return 0
+    if text.isascii():
+        return int(len(text) / OTHER_CHARS_PER_TOKEN)
+    n = len(text)
+    b = len(text.encode("utf-8"))
+    # 常见 CJK 字符 UTF-8 为 3 字节（b - n 贡献 +2）；ASCII 为 1 字节（+0）
+    cjk_est = (b - n) / 2.0
+    other_est = max(0.0, n - cjk_est)
+    return int(cjk_est * CJK_TOKENS_PER_CHAR + other_est / OTHER_CHARS_PER_TOKEN)
 
 
 def estimate_tokens(messages: list[Message]) -> int:
@@ -420,9 +427,99 @@ async def compact_history(
     summary_msg = Message.user(
         f"{SUMMARY_OPEN_TAG}\n{summary}\n{SUMMARY_CLOSE_TAG}\n{note}"
     )
+    covered_ids = [
+        m.id for m in to_summarize
+        if not is_compaction_summary(m) and getattr(m, "id", None)
+    ]
+    covered_through_seq = max(
+        (m.seq for m in to_summarize if getattr(m, "seq", None) is not None),
+        default=0,
+    )
+    agent._pending_compaction = {
+        "summary_text": summary_msg.text,
+        "summary_preview": summary[:600],
+        "covered_through_seq": covered_through_seq,
+        "covered_ids": covered_ids,
+        "before_messages": len(history),
+        "after_messages": len(recent) + 2,
+    }
     agent.history = [history[0], summary_msg] + list(recent)
+    # 压缩后真实历史已缩水：清掉旧轮上报的 last_prompt_tokens 下限与估算缓存，
+    # 避免 used_context_tokens() 在下次调模型前一直停留在压缩前的水位
+    agent.last_prompt_tokens = 0
+    agent._ctx_cache_fp = None
+    if hasattr(agent, "note_cache_invalidation"):
+        agent.note_cache_invalidation("compaction")
     return CompactionEvent(
         before_messages=len(history),
         after_messages=len(agent.history),
         summary_chars=len(summary),
+        covered_through_seq=covered_through_seq,
+        summary=summary[:600],
     )
+
+
+OBS_MASK_PREFIX = "[older tool output pruned:"
+OBS_MASK_HEAD_CHARS = 240
+OBS_MASK_MIN_CHARS = 1_200
+
+
+def prune_stale_tool_results(
+    agent,
+    keep_recent: int = 8,
+    min_result_chars: int = OBS_MASK_MIN_CHARS,
+) -> int:
+    """Observation Masking：对远端旧轮次的超大工具结果做零模型开销折叠。
+
+    在触发昂贵的有损 LLM 摘要前，先把最近 ``keep_recent`` 条之外的旧
+    ``ToolResultBlock`` 长正文收缩成短预览（保留首段与工具输出落盘路径指针），
+    不发任何 API 请求、不改变工具调用/结果的协议配对结构。返回被折叠的结果数。
+    """
+    from ..messages import ToolResultBlock
+
+    history = agent.history
+    if len(history) <= keep_recent + 1:
+        return 0
+    cutoff = _safe_recent_start(history, keep_recent)
+    if cutoff <= 1:
+        return 0
+    masked_count = 0
+    new_history = list(history)
+    for idx in range(1, cutoff):
+        m = history[idx]
+        if m.role != "tool" or not m.content:
+            continue
+        changed = False
+        new_blocks = []
+        for b in m.content:
+            if (
+                isinstance(b, ToolResultBlock)
+                and isinstance(b.content, str)
+                and len(b.content) > min_result_chars
+                and not b.content.startswith(OBS_MASK_PREFIX)
+            ):
+                lines = b.content.count("\n") + 1
+                head = b.content[:OBS_MASK_HEAD_CHARS].rstrip()
+                spill_hint = ""
+                if ".skysheep/tool-outputs/" in b.content:
+                    m_path = re.search(r"(\.skysheep/tool-outputs/[^\s\]]+)", b.content)
+                    if m_path:
+                        spill_hint = f"\n(full output: {m_path.group(1)})"
+                stub = (
+                    f"{OBS_MASK_PREFIX} {len(b.content)} chars, {lines} lines]\n"
+                    f"{head}\n…{spill_hint}"
+                )
+                new_blocks.append(b.model_copy(update={"content": stub}))
+                changed = True
+                masked_count += 1
+            else:
+                new_blocks.append(b)
+        if changed:
+            new_history[idx] = m.model_copy(update={"content": new_blocks})
+    if masked_count:
+        agent.history = new_history
+        agent.last_prompt_tokens = 0
+        agent._ctx_cache_fp = None
+        if hasattr(agent, "note_cache_invalidation"):
+            agent.note_cache_invalidation("observation_masking")
+    return masked_count

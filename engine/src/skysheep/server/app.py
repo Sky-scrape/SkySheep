@@ -21,12 +21,15 @@ import socket
 import sys
 import time
 from contextlib import asynccontextmanager
+from http.cookies import SimpleCookie
 from pathlib import Path
 from urllib.parse import quote
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers, MutableHeaders
 
 from ..bgtasks import spawn_bg
 from ._dispatch_automation import METHODS as _M_automation
@@ -172,44 +175,65 @@ def _request_host_allowed(host_header: str, client) -> bool:
     return _host_header_is_own_machine(host_header)
 
 
+_INDEX_CSP = (
+    # 首帧主题脚本的 sha256：index.html 里唯一一段内联脚本
+    # （改这段脚本必须同步这个哈希，否则它会被 CSP 静默拦掉——
+    # 第一次打开会闪一下默认外观；回归护栏见 tests/test_security_hardening.py）
+    "default-src 'self'; "
+    "script-src 'self' 'sha256-yTfRcF4S8JITZgIyPmZqXAxTBWeKXz7k9eOsH8kDktE='; "  # noqa: E501
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self' ws: wss:; "
+    "frame-src 'self' http: https:; "
+    "media-src 'self' data: blob:; "
+    "object-src 'none'; base-uri 'self'; form-action 'self'; "
+    "frame-ancestors 'self'"
+)
+
+
+class _HostGuardMiddleware:
+    """纯 ASGI 的 HTTP Host 校验与点击劫持/CSP 响应头（WS 在 ws_endpoint 单独做）。"""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        headers = Headers(scope=scope)
+        if not _request_host_allowed(headers.get("host", ""), scope.get("client")):
+            # 421 Misdirected Request：语义正好是「本服务器不愿为该 Host 服务」
+            resp = JSONResponse({"detail": "Host 不指向本机，已拒绝"}, status_code=421)
+            await resp(scope, receive, send)
+            return
+        path = scope.get("path", "")
+
+        async def send_with_security_headers(message):
+            if message["type"] == "http.response.start":
+                resp_headers = MutableHeaders(scope=message)
+                # 界面不允许被外部页面嵌进 iframe（安全审查低危项）：点击劫持面收掉。
+                # /preview 自己的 iframe 是内嵌资源、不受这条限制（只作用于本响应）
+                resp_headers.setdefault("X-Frame-Options", "SAMEORIGIN")
+                if path == "/":
+                    # 主文档上完整 CSP（审查 P3-21）：脚本只认自身文件 + 首帧主题脚本
+                    # 的内容哈希（index.html 内联的那段「首帧外观」）；样式放行内联
+                    # （Markdown 渲染器/代码高亮大量内联样式与 style 属性）；iframe 面
+                    # 板要能打开外部网页（浏览器预览）。其余响应维持仅 frame-ancestors
+                    # ——/preview 装的是用户项目里的 HTML，自带脚本，套本应用的脚本
+                    # 白名单会把它们全拦死。
+                    resp_headers.setdefault("Content-Security-Policy", _INDEX_CSP)
+                else:
+                    resp_headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
+            await send(message)
+
+        await self.app(scope, receive, send_with_security_headers)
+
+
 def _host_guard(app) -> None:
     """HTTP 侧的 Host 校验（WS 侧在 ws_endpoint 里单独做：中间件不覆盖 websocket）。"""
-
-    @app.middleware("http")
-    async def _reject_foreign_host(request, call_next):
-        if not _request_host_allowed(request.headers.get("host", ""), request.client):
-            # 421 Misdirected Request：语义正好是「本服务器不愿为该 Host 服务」
-            return JSONResponse({"detail": "Host 不指向本机，已拒绝"}, status_code=421)
-        resp = await call_next(request)
-        # 界面不允许被外部页面嵌进 iframe（安全审查低危项）：点击劫持面收掉。
-        # /preview 自己的 iframe 是内嵌资源、不受这条限制（只作用于本响应）
-        resp.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
-        if request.url.path == "/":
-            # 主文档上完整 CSP（审查 P3-21）：脚本只认自身文件 + 首帧主题脚本
-            # 的内容哈希（index.html 内联的那段「首帧外观」）；样式放行内联
-            # （Markdown 渲染器/代码高亮大量内联样式与 style 属性）；iframe 面
-            # 板要能打开外部网页（浏览器预览）。其余响应维持仅 frame-ancestors
-            # ——/preview 装的是用户项目里的 HTML，自带脚本，套本应用的脚本
-            # 白名单会把它们全拦死。
-            resp.headers.setdefault(
-                "Content-Security-Policy",
-                # 首帧主题脚本的 sha256：index.html 里唯一一段内联脚本
-                # （改这段脚本必须同步这个哈希，否则它会被 CSP 静默拦掉——
-                # 第一次打开会闪一下默认外观；回归护栏见 tests/test_security_hardening.py）
-                "default-src 'self'; "
-                "script-src 'self' 'sha256-yTfRcF4S8JITZgIyPmZqXAxTBWeKXz7k9eOsH8kDktE='; "  # noqa: E501
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob:; "
-                "font-src 'self' data:; "
-                "connect-src 'self' ws: wss:; "
-                "frame-src 'self' http: https:; "
-                "media-src 'self' data: blob:; "
-                "object-src 'none'; base-uri 'self'; form-action 'self'; "
-                "frame-ancestors 'self'",
-            )
-        else:
-            resp.headers.setdefault("Content-Security-Policy", "frame-ancestors 'self'")
-        return resp
+    app.add_middleware(_HostGuardMiddleware)
 
 
 def _ws_origin_allowed(ws: WebSocket) -> bool:
@@ -240,17 +264,20 @@ def _static_dir() -> Path:
 
 
 def _no_store_static(app) -> None:
-    """手写静态资源（index.html / app.js / app-tools.js / app.css）一律 no-store。
+    """手写静态资源的缓存策略（纯 ASGI）：入口 no-store，JS/CSS 走 no-cache + ETag 协商。
 
-    前端是零构建手写资源，文件名不带指纹，StaticFiles 默认的 ETag 协商在
-    WebView 上可能让旧窗口继续用缓存里的 app.js——改了前端却看不到效果，
-    每次都要用户手动强刷。这几个文件加起来不到 500KB 且是本地磁盘读，
-    每次都取最新版远比省这点 IO 划算。app-tools.js（工具配置区块，从 app.js
-    拆出）与 app.js 必须同版配套，混用新旧两份会缺函数，更要禁缓存。
+    前端是零构建手写资源，文件名不带指纹，JS+CSS+HTML 原始体积约 3 MB；
+    改版时若吃启发式缓存会让旧窗口继续用旧脚本、函数缺失或混跑。
+    · 入口文档与 PWA 控制文件（/、/static/index.html、/sw.js、/manifest.webmanifest）
+      仍用 ``Cache-Control: no-store, must-revalidate``，确保每次都直取最新入口；
+    · 手写 .js / .css（不含 /sw.js）改用 ``Cache-Control: no-cache``：每次刷新仍向
+      服务端校验 ETag，未变化返回 304（几乎 0 KB 传输），更新后立刻拉新；
+    · ``no_store`` 集合字面量仍保留全部顶层 JS/CSS（与 index.html / sw.js 的
+      三清单对齐断言由 tests/test_frontend_wiring.py 与 test_audit_static_lists.py
+      通过源码正则解析，务必保持字面量结构不变）。
 
     刻意不包括 /static/vendor/：那是第三方构建产物（mermaid 单文件 3.3MB）
-    且随手写代码一起发版，局域网手机访问时每次重下代价太大——它们靠 ETag
-    协商已经足够。
+    且随手写代码一起发版，靠 ETag 协商已经足够。
     """
     no_store = {
         "/",
@@ -268,6 +295,7 @@ def _no_store_static(app) -> None:
         # 协作卡片渲染（圆桌/对抗/团队卡）：从 app.js 拆出的分区模块
         "/static/app-cards.js",
         # 操作过程时间线（思考行/工具行/过程框）：从 app.js 拆出的分区模块
+        "/static/app-markdown.js",
         "/static/app-proc.js",
         "/static/app-minimap.js",
         # 聊天渲染+流式增量渲染：从 app.js 拆出的分区模块（先于 app.js 加载）
@@ -309,12 +337,34 @@ def _no_store_static(app) -> None:
         "/sw.js",
     }
 
-    @app.middleware("http")
-    async def _static_headers(request, call_next):
-        resp = await call_next(request)
-        if request.url.path in no_store:
-            resp.headers["Cache-Control"] = "no-store, must-revalidate"
-        return resp
+    class _StaticHeadersMiddleware:
+        def __init__(self, asgi_app):
+            self.app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            path = scope.get("path", "")
+            if path not in no_store:
+                await self.app(scope, receive, send)
+                return
+            # 入口与 PWA 控制文件保持 no-store；其余 .js/.css 允许 ETag/304 条件协商
+            cache_control = (
+                "no-cache"
+                if path != "/sw.js" and path.endswith((".js", ".css"))
+                else "no-store, must-revalidate"
+            )
+
+            async def send_with_cache_control(message):
+                if message["type"] == "http.response.start":
+                    headers = MutableHeaders(scope=message)
+                    headers["Cache-Control"] = cache_control
+                await send(message)
+
+            await self.app(scope, receive, send_with_cache_control)
+
+    app.add_middleware(_StaticHeadersMiddleware)
 
 
 STATIC_DIR = _static_dir()
@@ -547,53 +597,90 @@ def create_app(
         "<p style='opacity:.6'>若一直打不开，请确认电脑端 SkySheep 正在运行。</p></div></body></html>"
     )
 
-    @app.middleware("http")
-    async def _lan_token_guard(request, call_next):
-        cfg = backend.cfg
-        lan = bool(cfg is not None and cfg.server.lan)
-        ts = bool(cfg is not None and cfg.server.tailscale)
-        origin = client_origin(request.client)
-        # 仅远程访问（Tailscale）模式：物理局域网等非 tailnet 来源直接拒绝，
-        # tailnet 设备必须验令牌
-        if ts and not lan and origin == "other":
-            return HTMLResponse(FORBIDDEN_HTML, status_code=403)
-        # 本机（回环）永远免令牌：守卫挡的是别的设备，不能把桌面自己关在门外
-        # （此前 lan=true 时本机也要令牌，桌面窗口会弹"需要访问令牌"——2026-09-18 修复）
-        needs_token = origin != "local" and (lan or (ts and origin == "tailscale"))
-        if not needs_token:
-            return await call_next(request)
-        # fail closed：远程来源需要令牌而令牌为空（配置被手改坏等）时直接拒绝，
-        # 不能因为「没令牌可比对」就退化成无鉴权放行。连续试错的来源由
-        # token_throttle 即时拒绝（见 backend.TokenThrottle），失败都留痕给设置页。
-        ip = str(request.client[0]) if request.client else ""
-        if backend.token_throttle.blocked(ip):
-            backend.note_token_failure(ip, "http")
-            return HTMLResponse(FORBIDDEN_HTML, status_code=403)
-        token = (cfg.server.token if cfg is not None else "") or ""
-        if not token:
-            backend.note_token_failure(ip, "http")
-            return HTMLResponse(FORBIDDEN_HTML, status_code=403)
-        supplied = (
-            request.query_params.get("token")
-            or request.cookies.get("skysheep_token")
-            or request.headers.get("x-skysheep-token")
-            or ""
-        )
-        if supplied and hmac.compare_digest(supplied, token):
-            backend.token_throttle.note_success(ip)
-            backend.note_auth_success(ip, "http")
-            response = await call_next(request)
-            if request.query_params.get("token"):
+    # 静态资源等大文本 HTTP 响应透明 gzip（纯 ASGI，WS 直通）。
+    # 注册在所有守卫内层：认证 / Host 421 / 点路径 404 先短路，不浪费压缩开销。
+    app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+    class _LanTokenGuardMiddleware:
+        def __init__(self, asgi_app):
+            self.app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                await self.app(scope, receive, send)
+                return
+            cfg = backend.cfg
+            lan = bool(cfg is not None and cfg.server.lan)
+            ts = bool(cfg is not None and cfg.server.tailscale)
+            client = scope.get("client")
+            origin = client_origin(client)
+            # 仅远程访问（Tailscale）模式：物理局域网等非 tailnet 来源直接拒绝，
+            # tailnet 设备必须验令牌
+            if ts and not lan and origin == "other":
+                resp = HTMLResponse(FORBIDDEN_HTML, status_code=403)
+                await resp(scope, receive, send)
+                return
+            # 本机（回环）永远免令牌：守卫挡的是别的设备，不能把桌面自己关在门外
+            # （此前 lan=true 时本机也要令牌，桌面窗口会弹"需要访问令牌"——2026-09-18 修复）
+            needs_token = origin != "local" and (lan or (ts and origin == "tailscale"))
+            if not needs_token:
+                await self.app(scope, receive, send)
+                return
+            # fail closed：远程来源需要令牌而令牌为空（配置被手改坏等）时直接拒绝，
+            # 不能因为「没令牌可比对」就退化成无鉴权放行。连续试错的来源由
+            # token_throttle 即时拒绝（见 backend.TokenThrottle），失败都留痕给设置页。
+            ip = str(client[0]) if client else ""
+            if backend.token_throttle.blocked(ip):
+                backend.note_token_failure(ip, "http")
+                resp = HTMLResponse(FORBIDDEN_HTML, status_code=403)
+                await resp(scope, receive, send)
+                return
+            token = (cfg.server.token if cfg is not None else "") or ""
+            if not token:
+                backend.note_token_failure(ip, "http")
+                resp = HTMLResponse(FORBIDDEN_HTML, status_code=403)
+                await resp(scope, receive, send)
+                return
+            request = Request(scope)
+            query_token = request.query_params.get("token")
+            supplied = (
+                query_token
+                or request.cookies.get("skysheep_token")
+                or request.headers.get("x-skysheep-token")
+                or ""
+            )
+            if supplied and hmac.compare_digest(supplied, token):
+                backend.token_throttle.note_success(ip)
+                backend.note_auth_success(ip, "http")
+                if not query_token:
+                    await self.app(scope, receive, send)
+                    return
                 # 首次带 token 访问成功后种 cookie，静态资源等后续请求免拼参数
-                response.set_cookie(
-                    "skysheep_token", token, max_age=30 * 86400, httponly=True, samesite="lax"
-                )
-            return response
-        backend.token_throttle.note_failure(ip)
-        backend.note_token_failure(ip, "http")
-        if request.url.path == "/health":
-            return JSONResponse({"ok": False, "error": "token required"}, status_code=403)
-        return HTMLResponse(FORBIDDEN_HTML, status_code=403)
+                cookie = SimpleCookie()
+                cookie["skysheep_token"] = token
+                cookie["skysheep_token"]["max-age"] = str(30 * 86400)
+                cookie["skysheep_token"]["path"] = "/"
+                cookie["skysheep_token"]["httponly"] = True
+                cookie["skysheep_token"]["samesite"] = "lax"
+                cookie_header = cookie.output(header="").strip()
+
+                async def send_with_cookie(message):
+                    if message["type"] == "http.response.start":
+                        headers = MutableHeaders(scope=message)
+                        headers.append("set-cookie", cookie_header)
+                    await send(message)
+
+                await self.app(scope, receive, send_with_cookie)
+                return
+            backend.token_throttle.note_failure(ip)
+            backend.note_token_failure(ip, "http")
+            if scope.get("path", "") == "/health":
+                resp = JSONResponse({"ok": False, "error": "token required"}, status_code=403)
+            else:
+                resp = HTMLResponse(FORBIDDEN_HTML, status_code=403)
+            await resp(scope, receive, send)
+
+    app.add_middleware(_LanTokenGuardMiddleware)
 
     @app.get("/health")
     async def health() -> dict:
@@ -639,13 +726,20 @@ def create_app(
     _host_guard(app)
 
     # 点开头路径先挡在挂载之外：StaticFiles 不拒隐藏路径，见 _is_hidden_static_path。
-    @app.middleware("http")
-    async def _static_hidden_guard(request, call_next):
-        if request.url.path.startswith("/static") and _is_hidden_static_path(
-            request.url.path
-        ):
-            return JSONResponse({"ok": False, "error": "not found"}, status_code=404)
-        return await call_next(request)
+    class _StaticHiddenGuardMiddleware:
+        def __init__(self, asgi_app):
+            self.app = asgi_app
+
+        async def __call__(self, scope, receive, send):
+            if scope["type"] == "http":
+                path = scope.get("path", "")
+                if path.startswith("/static") and _is_hidden_static_path(path):
+                    resp = JSONResponse({"ok": False, "error": "not found"}, status_code=404)
+                    await resp(scope, receive, send)
+                    return
+            await self.app(scope, receive, send)
+
+    app.add_middleware(_StaticHiddenGuardMiddleware)
 
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
@@ -947,6 +1041,7 @@ def create_app(
         except WebSocketDisconnect:
             return
         finally:
+            backend.unsubscribe_emitter(emit)
             try:
                 backend.ws_emitters.remove(emit)
             except ValueError:

@@ -111,6 +111,7 @@ class ProjectMgmtMixin:
             max_concurrent=self.cfg.subagent_max_concurrent,
             usage_recorder=self._record_subagent_usage,
             event_emitter=self._ws_broadcast,
+            idle_wake_callback=self._on_subagent_terminal_wake,
             state_path=skysheep_home() / "subagent_tasks.json",
             job_containment=self.cfg.shell.job_containment,
             sandbox_level=self.cfg.shell.sandbox_level,

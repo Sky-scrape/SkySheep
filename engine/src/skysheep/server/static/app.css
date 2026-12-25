@@ -2394,12 +2394,21 @@ body:has(#view-factory:not(.hidden)) .agenda-reminder.notice-toast {
   border-radius: 2px; padding: 0 1px;
 }
 #session-list li .pin { flex-shrink: 0; font-size: var(--fs-cap); }
+#session-list li:not(.empty-hint):not(.s-group):not(.pgroup-head):not(.pgroup-more) {
+  position: relative; padding-left: 12px;
+}
 /* 被点开的会话行（当前会话，经典/分组两视图共用）：与项目组头的蓝色高亮区分开——
-   点会话不动组头的 active（项目高亮保留），会话行换用「左缘色条 + 淡主色底」
-   的另一种高亮；选中态存 activeSessionSid，列表重画后照它恢复 */
+   点会话不动组头的 active（项目高亮保留），会话行换用「左缘直竖条 + 淡主色底」
+   的另一种高亮（用 ::before 画，避免 inset shadow 贴着圆角拐成月牙、也避免与
+   拖拽落点指示的 box-shadow 冲突）；选中态存 activeSessionSid，列表重画后照它恢复 */
 #session-list li.sess-active {
   background: var(--blue-weak);
-  box-shadow: inset 3px 0 0 var(--blue);
+  font-weight: var(--fw-semi);
+}
+#session-list li.sess-active::before {
+  content: "";
+  position: absolute; left: 3px; top: 5px; bottom: 5px; width: 3px;
+  background: var(--blue); border-radius: 2px;
 }
 
 /* 归档入口与归档弹窗 */
@@ -2548,7 +2557,10 @@ body:has(#view-factory:not(.hidden)) .agenda-reminder.notice-toast {
 }
 #session-list li.s-group:first-child { margin-top: 2px; }
 #session-list li.s-group:hover { color: var(--text); }
-#session-list li.s-group.active { background: var(--blue); color: var(--on-accent); }
+#session-list li.s-group.active {
+  background: var(--blue); color: var(--on-accent);
+  border-color: transparent; box-shadow: none;
+}
 #session-list li.s-group .s-group-name { flex: 1; overflow: hidden; text-overflow: ellipsis; }
 /* 快聊提升为项目区一行后的历史样式（底部常驻区块）已移除，
    分组视图的快聊组仍用 .pgroup-head 系列样式 */
@@ -2811,6 +2823,18 @@ body:has(#view-factory:not(.hidden)) .agenda-reminder.notice-toast {
 /* 完全访问档：警示红底（放得最开的档位要一眼可辨） */
 #accept-switch.full { background: var(--bad); color: var(--on-accent); }
 #accept-switch.full:hover { background: var(--bad); filter: brightness(1.06); }
+
+/* 权限档位三选一弹层（复用 .rt-menu / .coop-mode-item 体系，适配全部主题） */
+.accept-menu { min-width: 268px; max-width: 310px; }
+.accept-mode-item.danger .coop-mode-label { color: var(--bad); }
+.accept-mode-item.danger.active { border-color: var(--bad); }
+.coop-single-tip { margin-top: 4px; padding-top: 6px; border-top: 1px dashed var(--line); opacity: .82; }
+.link-btn {
+  background: none; border: none; padding: 0 2px; margin: 0;
+  color: var(--blue); font: inherit; cursor: pointer; text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.link-btn:hover { filter: brightness(1.15); }
 
 /* 语音输入按钮：录音中红色脉动，转写中呼吸；与其它 cp-icon 同底座 */
 #voice-btn.recording { color: var(--on-accent); background: var(--reg); animation: voice-pulse var(--dur-loop) var(--ease-std) infinite; }
@@ -5392,6 +5416,10 @@ li.mcp-failed .mcp-bad { font-weight: var(--fw-bold); }
    共用），项目分栏只保留标题与列表；空态不再隐藏标题、也不再另设横线＋行。 */
 .project-list li { display: flex; align-items: center; gap: 7px; }
 .project-list .p-ico { width: 15px; height: 15px; flex-shrink: 0; color: var(--text2); }
+#project-list li.active {
+  background: var(--blue-weak); border-color: transparent;
+  box-shadow: none; color: var(--blue);
+}
 .project-list li.active .p-ico { color: var(--blue); }
 /* 激活项目名同分组组头的蓝字（与 quick-row.active 同款），两视图观感一致 */
 .project-list li.active .s-title { color: var(--blue); }
@@ -5442,9 +5470,10 @@ li.mcp-failed .mcp-bad { font-weight: var(--fw-bold); }
 /* 全收状态下按钮转为「展开全部」，箭头随之翻转朝上 */
 .fold-all.expand svg { transform: rotate(180deg); }
 
-/* 分组视图：文件夹头一行（整行点击展开/折叠，＋新建会话），会话条目缩进挂在其下 */
+/* 分组视图：文件夹头一行（整行点击展开/折叠，＋新建会话），会话条目缩进挂在其下
+   （18px 缩进 + 1px 边框 + 12px 左内边距 = 31px，恰好与组头 1px+8px+15px图标+7px间距 的标题起点对齐） */
 #session-list.by-project li:not(.pgroup-head):not(.pgroup-more):not(.empty-hint) {
-  margin-left: 15px;
+  margin-left: 18px;
 }
 /* 组头与经典视图项目行同一套规格（13px/亮字/15px 图标/7px 间距）：两种视图
    切换时行观感连贯，不再一边偏小偏灰一边正常 */
@@ -5452,6 +5481,7 @@ li.mcp-failed .mcp-bad { font-weight: var(--fw-bold); }
   display: flex; align-items: center; gap: 7px;
   font-size: var(--fs-md); font-weight: var(--fw-bold); color: var(--text);
 }
+#session-list li.pgroup-head:not(:first-child) { margin-top: 4px; }
 #session-list li.pgroup-head .p-ico { width: 15px; height: 15px; flex: 0 0 auto; }
 #session-list li.pgroup-head .pg-name {
   flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -5460,7 +5490,12 @@ li.mcp-failed .mcp-bad { font-weight: var(--fw-bold); }
    展开后恢复——组下有没有展开的会话行一眼可辨；空组本来无行可藏，不降 */
 #session-list li.pgroup-head:not(.open):not(.is-empty) .pg-name { opacity: .62; }
 #session-list li.pgroup-head:not(.open):not(.is-empty):hover .pg-name { opacity: 1; }
+#session-list li.pgroup-head.active {
+  background: transparent; border-color: transparent; box-shadow: none;
+}
+#session-list li.pgroup-head.active:hover { background: var(--blue-weak); }
 #session-list li.pgroup-head.active, #session-list li.pgroup-head.active .p-ico { color: var(--blue); }
+#session-list li.pgroup-head.active .pg-name { opacity: 1; }
 /* 组头拖动排序：拖动中半透明，悬停目标的插入位置用上下缘实线指示 */
 #session-list li.pgroup-head.dragging { opacity: .45; }
 #session-list li.pgroup-head.drop-above { box-shadow: inset 0 2px 0 var(--blue); }
@@ -5502,6 +5537,7 @@ li.mcp-failed .mcp-bad { font-weight: var(--fw-bold); }
 #session-list li.pgroup-head .pg-add:hover { color: var(--blue); background: var(--blue-weak); }
 /* 「显示更多 / 收起」与「添加项目」行 */
 #session-list li.pgroup-more { color: var(--dim); font-size: var(--fs-sm); }
+#session-list.by-project li.pgroup-more { margin-left: 18px; padding-left: 12px; }
 #session-list li.pgroup-more:hover { color: var(--text); }
 
 /* 分组视图的添加项目钮：标题行右端（视图切换、折叠钮之后），仅分组视图现
@@ -8825,9 +8861,6 @@ li.mod-row {
 #project-list li, #session-list li {
   border-radius: var(--r-md);
 }
-#project-list li.active, #session-list li.active {
-  box-shadow: inset 3px 0 0 var(--blue), var(--shadow-sm);
-}
 #side-bottom {
   margin-top: auto;
   flex-shrink: 0;
@@ -10333,13 +10366,12 @@ li.mod-row {
   details[open]::details-content { block-size: auto; }
 }
 
-/* —— 流式打字：新进入的字符 blur(6px) 渐显（dur-fast）；错峰 3ms/字、封顶 30ms
-   由 JS 标延迟（app-chat.js:661）。与 appendStream 的 180ms 重画间隔配套：
-   调 --dur-fast 要同步那个数，否则淡入会被下一次重画拦腰截断。
-   不给每个字符写 will-change：一次最多 600 个 span，常驻图层反而拖慢整轮 —— */
+/* —— 流式打字：新进入的字符仅做 opacity 渐显（dur-fast），去掉逐字 blur(6px)
+   避免数百个并发模糊滤镜图层拖慢合成；错峰 3ms/字、封顶 24ms 由 JS 标延迟
+   （app-chat.js），并配合 requestAnimationFrame 合并帧重画。 —— */
 @keyframes stream-char-in {
-  from { opacity: 0; filter: blur(6px); }
-  to   { opacity: 1; filter: blur(0); }
+  from { opacity: 0; }
+  to   { opacity: 1; }
 }
 .stream-ch {
   display: inline;
@@ -10819,3 +10851,120 @@ li.mcp-failed { border-left: 0; }
   display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
 .tc-wt-info { font-size: var(--fs-sm); color: var(--text2); }
+
+/* ---------- 对话增强：代码块头部/折叠、原生 MathML、错误卡、压缩分界、排队停靠区、分屏确认条 ---------- */
+.md .code-block {
+  margin: 8px 0;
+  border: 1.5px solid var(--line2);
+  border-left: 3px solid var(--blue);
+  border-radius: var(--r-md);
+  background: var(--paper-sunken);
+  overflow: hidden;
+}
+.md .code-block .code-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 4px 10px;
+  background: var(--paper-inset);
+  border-bottom: 1px solid var(--line);
+  font-size: var(--fs-cap); color: var(--dim);
+}
+.md .code-block .code-lang {
+  font-family: var(--font-mono); font-weight: var(--fw-semi); color: var(--text2);
+}
+.md .code-block .code-actions { display: flex; align-items: center; gap: 6px; }
+.md .code-block .code-head button {
+  padding: 1px 7px; font: inherit; font-size: var(--fs-cap);
+  color: var(--text2); background: var(--paper-raised);
+  border: 1px solid var(--line2); border-radius: var(--r-xs);
+  cursor: pointer;
+}
+.md .code-block .code-head button:hover { border-color: var(--blue); color: var(--blue); }
+.md .code-block pre {
+  margin: 0; border: none; border-radius: 0; background: transparent;
+}
+.md .code-block.folded pre { max-height: 280px; overflow-y: hidden; }
+
+.md .katex.math-block {
+  display: block; overflow-x: auto; margin: 8px 0; padding: 6px 10px;
+  background: var(--paper-inset); border-radius: var(--r-sm); text-align: center;
+}
+.md .katex math { font-size: 1.05em; }
+.md ul.md-task-list { list-style: none; padding-left: 8px; }
+.md .md-task-item { display: flex; align-items: baseline; gap: 6px; }
+.md .md-task-item input[type="checkbox"] { pointer-events: none; accent-color: var(--blue); }
+
+.msg.error .err-head { font-weight: var(--fw-bold); color: var(--reg); margin-bottom: 4px; }
+.msg.error .err-msg {
+  font-size: var(--fs-md); color: var(--text); white-space: pre-wrap; word-break: break-word;
+}
+.msg.error .err-advice {
+  margin-top: 6px; padding-top: 6px; border-top: 1px dashed var(--line2);
+  font-size: var(--fs-sm); color: var(--text2); line-height: 1.5;
+}
+.msg.error .err-actions {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 8px;
+}
+
+.compaction-divider {
+  align-self: stretch; max-width: var(--chat-max-w, 880px); width: 100%;
+  margin: 8px 0; font-size: var(--fs-sm); color: var(--dim);
+}
+.compaction-line {
+  display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap;
+  padding: 4px 10px; background: var(--paper-inset);
+  border: 1px dashed var(--line2); border-radius: var(--r-pill);
+}
+.compaction-toggle {
+  padding: 1px 7px; font: inherit; font-size: var(--fs-cap);
+  color: var(--blue); background: var(--paper-raised);
+  border: 1px solid var(--line2); border-radius: var(--r-pill); cursor: pointer;
+}
+.compaction-summary-body {
+  margin-top: 6px; padding: 8px 12px;
+  background: var(--paper-sunken); border: 1px solid var(--line);
+  border-radius: var(--r-sm); color: var(--text2);
+  white-space: pre-wrap; word-break: break-word; max-height: 220px; overflow-y: auto;
+}
+
+.queue-dock {
+  display: flex; flex-direction: column; gap: 4px;
+  margin-bottom: 6px; padding: 6px 10px;
+  background: var(--paper-raised); border: 1px dashed var(--line2); border-radius: var(--r-md);
+}
+.queue-dock.hidden { display: none; }
+.queue-dock-title { font-size: var(--fs-cap); font-weight: var(--fw-semi); color: var(--gold); }
+.queue-dock-item {
+  display: flex; align-items: center; gap: 8px; min-width: 0;
+  padding: 3px 6px; background: var(--card); border: 1px solid var(--line); border-radius: var(--r-xs);
+}
+.queue-dock-idx { font-family: var(--font-mono); font-size: var(--fs-cap); color: var(--dim); flex-shrink: 0; }
+.queue-dock-text {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: var(--fs-sm); color: var(--text);
+}
+.queue-dock-cancel {
+  flex-shrink: 0; padding: 1px 6px; font: inherit; font-size: var(--fs-cap);
+  color: var(--text2); background: transparent; border: 1px solid var(--line2);
+  border-radius: var(--r-xs); cursor: pointer;
+}
+.queue-dock-cancel:hover { border-color: var(--reg); color: var(--reg); }
+
+.user-bubble .steer-tag {
+  font-size: var(--fs-cap); color: var(--gold); font-weight: var(--fw-semi);
+  margin-bottom: 4px;
+}
+
+.split-perm-bar {
+  flex-shrink: 0; display: flex; flex-direction: column; gap: 6px;
+  padding: 8px 12px; background: var(--paper-raised);
+  border-top: 2px solid var(--gold); border-bottom: 1px solid var(--line);
+}
+.split-perm-bar[hidden] { display: none; }
+.split-perm-head { display: flex; align-items: center; gap: 8px; font-size: var(--fs-sm); font-weight: var(--fw-bold); }
+.split-perm-detail {
+  font-family: var(--font-mono); font-size: var(--fs-cap); color: var(--text2);
+  max-height: 84px; overflow-y: auto; white-space: pre-wrap; word-break: break-all;
+}
+.split-perm-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.split-stop { flex-shrink: 0; padding: 4px 8px; font-size: var(--fs-sm); }
+

@@ -53,11 +53,28 @@ _STATUS_PARAM_REJECTED = (400, 422)
 _STATUS_NEVER_RETRY = (401, 403, 429)
 
 
+# 与 anthropic_provider.py 保持同一拆分标记，保护静态 system 前缀缓存
+_MEMORY_SPLIT_MARKER = "\n# User memory（"
+
+
+def _split_system_memory(sys: str) -> tuple[str, str]:
+    """把静态系统提示词与动态检索记忆段拆开；无记忆段或边界非法时原样返回。"""
+    idx = sys.find(_MEMORY_SPLIT_MARKER)
+    if idx > 0:
+        prefix = sys[:idx]
+        mem = sys[idx:]
+        if prefix.strip() and mem.strip():
+            return prefix, mem.lstrip("\n")
+    return sys, ""
+
+
 def to_openai_messages(messages: list[Message]) -> list[dict]:
     sys = system_text(messages)
+    static_sys, dynamic_mem = _split_system_memory(sys) if sys else ("", "")
     out: list[dict] = []
     if sys:
-        out.append({"role": "system", "content": sys})
+        out.append({"role": "system", "content": static_sys})
+    last_user_idx: int | None = None
     for m in dialogue(messages):
         if m.role == "user":
             imgs = [b for b in m.content if isinstance(b, ImageBlock)]
@@ -74,6 +91,7 @@ def to_openai_messages(messages: list[Message]) -> list[dict]:
                 out.append({"role": "user", "content": parts})
             else:
                 out.append({"role": "user", "content": m.text})
+            last_user_idx = len(out) - 1
         elif m.role == "assistant":
             payload: dict = {"role": "assistant", "content": m.text or None}
             # 思考型模型（DeepSeek reasoning_content 等）要求把上一轮推理内容回传
@@ -102,6 +120,18 @@ def to_openai_messages(messages: list[Message]) -> list[dict]:
                             "content": b.content,
                         }
                     )
+    if dynamic_mem:
+        if last_user_idx is not None:
+            content = out[last_user_idx]["content"]
+            if isinstance(content, list):
+                content.append({"type": "text", "text": dynamic_mem})
+            else:
+                out[last_user_idx]["content"] = (
+                    f"{content}\n\n{dynamic_mem}" if content else dynamic_mem
+                )
+        else:
+            # 无 user 消息时回退到 system，避免动态记忆丢失
+            out[0]["content"] = sys
     return out
 
 

@@ -39,6 +39,7 @@ import asyncio
 import json
 import logging
 import time
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ...bgtasks import spawn_bg
@@ -504,9 +505,15 @@ class ChatPipelineMixin:
             raise
 
     async def _auto_title(self, sid: str, first_user: str, first_reply: str) -> None:
-        """首轮结束后用当前模型生成简短标题；失败保持原状，绝不影响主流程。"""
-        if getattr(self.provider, "demo_mode", False):
-            return  # 演示模式不额外消耗脚本组，标题保持首行截断即可
+        """首轮结束后用当前会话生效的模型生成简短标题；失败保持原状，绝不影响主流程。"""
+        rt = self.runtimes.get(sid)
+        prov = (
+            rt.agent.provider
+            if (rt is not None and rt.agent is not None and rt.agent.provider is not None)
+            else self.provider
+        )
+        if prov is None or getattr(prov, "demo_mode", False):
+            return  # 无可用模型或演示模式不额外消耗脚本组，标题保持首行截断即可
         if sid in self._titling:
             return
         if sid in self._manually_named:
@@ -521,7 +528,7 @@ class ChatPipelineMixin:
                 "给下面的对话起一个不超过12个字的中文标题，概括主题。"
                 "只输出标题本身，不要引号、句号或任何解释。\n\n" + seed
             )
-            raw = (await collect_stream_text(self.provider, prompt)).strip()
+            raw = (await collect_stream_text(prov, prompt)).strip()
             title = raw.splitlines()[0].strip(' \t"“”「」』【】。，；：')[:24] if raw else ""
             if not title or title == cur_title:
                 return
@@ -540,10 +547,49 @@ class ChatPipelineMixin:
         finally:
             self._titling.discard(sid)
 
+    async def _persist_pending_compaction(self, agent, sid: str) -> int | None:
+        """将压缩断点（若有）持久化到 session_compactions 表，返回覆盖截止 seq。"""
+        rec = getattr(agent, "_pending_compaction", None)
+        if not rec or not sid:
+            return None
+        agent._pending_compaction = None
+        covered_seq = int(rec.get("covered_through_seq") or 0)
+        covered_ids = set(rec.get("covered_ids") or ())
+        if covered_ids:
+            for hm in list(getattr(agent, "history", ()) or ()):
+                if getattr(hm, "id", None) in covered_ids and getattr(hm, "seq", None):
+                    covered_seq = max(covered_seq, int(hm.seq))
+            if covered_seq <= 0:
+                try:
+                    db_msgs = await self.store.load_messages(sid)
+                    for dm in db_msgs:
+                        if dm.id in covered_ids and dm.seq:
+                            covered_seq = max(covered_seq, int(dm.seq))
+                except Exception:  # noqa: BLE001
+                    pass
+        try:
+            prev = await self.store.latest_compaction(sid)
+            if prev and prev["covered_through_seq"] > covered_seq:
+                covered_seq = prev["covered_through_seq"]
+            if covered_seq <= 0:
+                return None
+            await self.store.save_compaction(
+                sid,
+                summary_text=str(rec.get("summary_text") or ""),
+                summary_preview=str(rec.get("summary_preview") or ""),
+                covered_through_seq=covered_seq,
+                before_messages=int(rec.get("before_messages") or 0),
+                after_messages=int(rec.get("after_messages") or 0),
+            )
+            return covered_seq
+        except Exception as e:  # noqa: BLE001
+            logging.getLogger("skysheep").warning("压缩断点持久化失败（忽略）：%s", e)
+            return None
+
     async def _reload_agent_history(
         self, agent, sid: str, system: str | None = None
     ) -> list[Message]:
-        """从存储重载会话历史，并保证系统提示词仍在最前面；返回重载到的消息。
+        """从存储重载会话历史，并保证系统提示词仍在最前面；返回重载到的全量消息。
 
         system 消息从不落库——它由 compose_system() 按当前技能/项目/工具实时生成，
         落库等于把过期提示词固化下来。所以 load_history(msgs) 之后必须补回：
@@ -551,9 +597,23 @@ class ChatPipelineMixin:
         Agent 的工具用法约定、项目上下文、技能清单全部丢失。旧写法
         `load_history(msgs or [Message.system(...)])` 只兜住了空会话，非空会话
         （也就是真正需要重载的那些）正好漏掉。
+        存在持久化压缩断点时，Agent 上下文按最新摘要 + 断点之后的消息装配，
+        避免 runtime 淘汰或重启后再次花费 token 重新压缩。
         """
         msgs = await self.store.load_messages(sid)
-        agent.load_history(msgs)
+        comp = None
+        try:
+            comp = await self.store.latest_compaction(sid)
+        except Exception:  # noqa: BLE001
+            comp = None
+        if comp and comp.get("covered_through_seq", 0) > 0 and comp.get("summary_text"):
+            cutoff = int(comp["covered_through_seq"])
+            tail = [m for m in msgs if (m.seq or 0) > cutoff]
+            while tail and tail[0].role == "tool":
+                tail.pop(0)
+            agent.load_history([Message.user(comp["summary_text"]), *tail])
+        else:
+            agent.load_history(msgs)
         if system is None:
             # 跨项目分屏列的 runtime 绑定会话所属项目：系统提示词按它自己的
             # 工作目录组装（cwd 与项目约定对齐）；其余走 compose_system()
@@ -579,17 +639,294 @@ class ChatPipelineMixin:
         new_msgs 只含「还没在途落库」的消息；摘要要从本轮全部新增里挑，
         否则增量落库已经把最终回答写掉的轮次会算不出会话摘要。
         """
-        for m in new_msgs:
-            await self.store.append_message(sid, m)
-        await self.store.touch(sid)
         summary = next(
             (m.text.strip().replace("\n", " ")[:120]
              for m in reversed(summary_src if summary_src is not None else new_msgs)
              if m.role == "assistant" and m.text.strip()),
             "",
         )
-        if summary:
-            await self.store.set_summary(sid, summary)
+        await self.store.append_messages_batch(
+            sid, new_msgs, touch=True, summary=(summary or None),
+        )
+
+    def _record_turn_event(
+        self,
+        ev: dict,
+        *,
+        sid: str,
+        run_id: str,
+        turn_stats: dict,
+        turn_fail: dict,
+        perm_pending: dict[str, float],
+        call_seen: dict[tuple[str, str], int],
+    ) -> None:
+        """从单条轮次事件累加运行统计并更新 RunCenter 状态。"""
+        kind = ev.get("kind")
+        if kind == "tool_call_started":
+            self.runs.update(run_id, state="tool_running",
+                             detail="正在执行 " + str(ev.get("name") or ""))
+            ck = (
+                str(ev.get("name") or ""),
+                json.dumps(ev.get("input") or {}, ensure_ascii=False,
+                           sort_keys=True, default=str)[:2000],
+            )
+            seen = call_seen.get(ck, 0) + 1
+            call_seen[ck] = seen
+            if seen > 1:
+                turn_stats["dup_tool_calls"] += 1
+        elif kind == "tool_call_finished":
+            self.runs.update(run_id, state="thinking")
+            ms = int(ev.get("duration_ms") or 0)
+            turn_stats["tool_calls"] += 1
+            turn_stats["tool_ms"] += ms
+            if turn_stats["slowest_tool"] == "" or ms > turn_stats["slowest_tool_ms"]:
+                turn_stats["slowest_tool_ms"] = ms
+                turn_stats["slowest_tool"] = str(ev.get("name") or "")
+            if ev.get("is_error"):
+                turn_stats["tool_errors"] += 1
+        elif kind == "permission_request":
+            self.runs.update(run_id, state="waiting_permission",
+                             detail="等待确认：" + str(ev.get("tool_name") or ""))
+            self._fire_permission_push({**ev, "session_id": sid})
+            rid = ev.get("request_id") or ""
+            if rid:
+                perm_pending[rid] = time.monotonic()
+        elif kind == "permission_resolved":
+            self.runs.update(run_id, state="thinking")
+            rid = ev.get("request_id") or ""
+            t0 = perm_pending.pop(rid, None)
+            if t0 is not None:
+                turn_stats["permission_waits"] += 1
+                turn_stats["permission_ms"] += int((time.monotonic() - t0) * 1000)
+        elif kind == "notice" and "自动重试" in str(ev.get("message") or ""):
+            self.runs.update(run_id, state="retrying",
+                             detail=str(ev.get("message") or "")[:200])
+        elif kind == "error":
+            # Agent 会把部分 Provider 异常吞成 ErrorEvent 后继续收尾：这里显式记录失败证据
+            turn_fail.setdefault("error", str(ev.get("message") or "")[:300])
+            turn_fail.setdefault("category", str(ev.get("category") or ""))
+            self.runs.update(
+                run_id, state="failed", error=str(ev.get("message") or "")[:300], detail=""
+            )
+        elif kind == "turn_finished":
+            if str(ev.get("stop_reason") or "") == "error":
+                turn_fail.setdefault("stop_reason", "error")
+
+    async def _broadcast_user_turn(
+        self, sid: str, text: str, images: list[ImageBlock] | None,
+        source_emit: EmitFn, *, regenerate: bool,
+    ) -> str:
+        """向其他在线连接广播 user_message，并按首条消息补齐空会话标题。"""
+        others = [w for w in list(self.ws_emitters) if w is not source_emit]
+        if others and (text or images):
+            u_ev = {
+                "kind": "user_message", "session_id": sid, "text": text,
+                "images": [
+                    {"media_type": b.media_type, "data": b.data}
+                    for b in (images or []) if getattr(b, "type", "") == "image"
+                ],
+            }
+            for ws_emit in others:
+                try:
+                    spawn_bg(ws_emit(u_ev))
+                except RuntimeError:
+                    continue
+        sess_title = await self.store.get_session_title(sid)
+        if not sess_title and not regenerate:
+            sess_title = text[:40] or ("[图片]" if images else "")
+            await self.store.set_title(sid, sess_title)
+        return sess_title
+
+    async def _harvest_persist_task(self, persist_task: asyncio.Task, sid: str) -> None:
+        """在轮次被取消时收割后台 persist_task，保证不会与下一轮并发撞 seq。"""
+        deadline = time.monotonic() + _PERSIST_HARVEST_TIMEOUT
+        while not persist_task.done() and time.monotonic() < deadline:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(persist_task),
+                    timeout=max(0.05, deadline - time.monotonic()),
+                )
+            except asyncio.CancelledError:
+                asyncio.current_task().uncancel()
+            except TimeoutError:
+                pass
+        if not persist_task.done():
+            persist_task.cancel()
+            obs_warning(
+                "persist",
+                f"turn persist harvest timed out, cancelled sid={sid}",
+                session_id=sid,
+            )
+        elif not persist_task.cancelled():
+            exc = persist_task.exception()
+            if exc is not None:
+                obs_warning(
+                    "persist",
+                    f"turn persist failed after cancel sid={sid}: {exc!r}",
+                    session_id=sid,
+                )
+
+    async def _finalize_turn_records(
+        self,
+        sid: str,
+        run_id: str,
+        agent,
+        *,
+        new_msgs: list[Message],
+        turn_stats: dict,
+        turn_fail: dict[str, str],
+        turn_exc: BaseException | None,
+        stopped: bool,
+        rt_meta: dict | None,
+        tm_meta: dict | None,
+        adv_meta: dict | None,
+        turn_t0: float,
+        tin0: int,
+        tout0: int,
+        tcached0: int,
+        wants_title: bool,
+        text: str,
+    ) -> None:
+        """收口 RunCenter 终态、落库用量统计、结构化耗时日志、自动标题与记忆提炼。"""
+        run_final_state = "completed"
+        if stopped:
+            run_final_state = "cancelled"
+        elif turn_exc is not None:
+            run_final_state = "failed"
+        elif "cancelled" in (
+            (tm_meta or {}).get("status"),
+            (rt_meta or {}).get("status"),
+            (adv_meta or {}).get("status"),
+        ):
+            run_final_state = "cancelled"
+        elif turn_fail:
+            run_final_state = "failed"
+        run_error = (
+            (type(turn_exc).__name__ + ": " + str(turn_exc)[:200]) if turn_exc
+            else (turn_fail.get("error") or None)
+        )
+        self.runs.update(
+            run_id, state=run_final_state, error=run_error, detail="",
+            tools_used=turn_stats["tool_calls"],
+        )
+        try:
+            prov = getattr(agent, "provider", None)
+            turn_failed = bool(turn_exc) or bool(turn_fail)
+            await self.store.add_usage(
+                sid,
+                getattr(prov, "name", "") or self.provider_name,
+                getattr(prov, "model", "") or self.provider_model,
+                agent.total_in_tokens - tin0, agent.total_out_tokens - tout0,
+                agent.total_cached_tokens - tcached0,
+                tool_calls=turn_stats["tool_calls"],
+                tool_errors=turn_stats["tool_errors"],
+                failed=1 if turn_failed else 0,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+        await self._check_budget_alerts()
+        in_delta = agent.total_in_tokens - tin0
+        out_delta = agent.total_out_tokens - tout0
+        cached_delta = agent.total_cached_tokens - tcached0
+        cache_hit_pct = (
+            round(100.0 * cached_delta / in_delta, 1)
+            if in_delta > 0 and cached_delta > 0 else None
+        )
+        cache_invalidations = list(getattr(agent, "_cache_invalidations", []) or [])
+        masked_results = int(getattr(agent, "_turn_masked_results", 0) or 0)
+        tool_spills = int(getattr(agent, "_turn_tool_spills", 0) or 0)
+        overflow_recoveries = int(getattr(agent, "_turn_overflow_recoveries", 0) or 0)
+        fallback_switches = int(getattr(agent, "_turn_fallback_switches", 0) or 0)
+        try:
+            obs_info(
+                "turn",
+                f"turn finished sid={sid}",
+                session_id=sid,
+                duration_ms=int((time.monotonic() - turn_t0) * 1000),
+                stopped=stopped or None,
+                roundtable=bool(rt_meta) or None,
+                adversarial=bool(adv_meta) or None,
+                team=bool(tm_meta) or None,
+                tool_calls=turn_stats["tool_calls"] or None,
+                tool_ms=turn_stats["tool_ms"] or None,
+                tool_errors=turn_stats["tool_errors"] or None,
+                dup_tool_calls=turn_stats["dup_tool_calls"] or None,
+                slowest_tool=turn_stats["slowest_tool"] or None,
+                slowest_tool_ms=turn_stats["slowest_tool_ms"] or None,
+                permission_waits=turn_stats["permission_waits"] or None,
+                permission_ms=turn_stats["permission_ms"] or None,
+                in_tokens=in_delta or None,
+                out_tokens=out_delta or None,
+                cached_tokens=cached_delta or None,
+                cache_hit_pct=cache_hit_pct,
+                cache_invalidations=",".join(cache_invalidations) if cache_invalidations else None,
+                masked_results=masked_results or None,
+                tool_spills=tool_spills or None,
+                overflow_recoveries=overflow_recoveries or None,
+                fallback_switches=fallback_switches or None,
+                error=(
+                    f"{type(turn_exc).__name__}: {str(turn_exc)[:200]}"
+                    if turn_exc else (
+                        ": ".join(
+                            x for x in (
+                                turn_fail.get("category"), turn_fail.get("error")
+                            ) if x
+                        )[:300] or None
+                    )
+                ),
+            )
+        except Exception:  # noqa: BLE001 - 日志不能影响主流程
+            pass
+        if self.cfg.agent.trace_turns:
+            trace_payload = {
+                "ts": time.time(),
+                "run_id": run_id,
+                "session_id": sid,
+                "state": run_final_state,
+                "duration_ms": int((time.monotonic() - turn_t0) * 1000),
+                "in_tokens": in_delta,
+                "out_tokens": out_delta,
+                "cached_tokens": cached_delta,
+                "cache_hit_pct": cache_hit_pct,
+                "cache_invalidations": cache_invalidations,
+                "masked_results": masked_results,
+                "tool_spills": tool_spills,
+                "overflow_recoveries": overflow_recoveries,
+                "fallback_switches": fallback_switches,
+                "steps": list(getattr(agent, "_turn_trace_steps", []) or []),
+            }
+            trace_root = getattr(agent, "working_dir", None) or self.working_dir
+            if trace_root is not None:
+                try:
+                    await asyncio.to_thread(self._append_turn_trace, trace_root, sid, trace_payload)
+                except Exception:  # noqa: BLE001
+                    pass
+        if wants_title and sid not in self._titling:
+            first_user = text
+            first_reply = next(
+                (m.text.strip() for m in new_msgs if m.role == "assistant" and m.text.strip()), ""
+            )
+            if first_user:
+                spawn_bg(self._auto_title(sid, first_user, first_reply))
+        self.schedule_turn_distill(sid, new_msgs)
+
+    @staticmethod
+    def _append_turn_trace(workdir: Path, sid: str, payload: dict) -> None:
+        """把每轮结构化执行轨迹追加写入 .skysheep/traces/<sid>.jsonl（单文件 2 MB 上限滚动）。"""
+        trace_dir = workdir / ".skysheep" / "traces"
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        gi = workdir / ".skysheep" / ".gitignore"
+        if not gi.exists():
+            gi.write_text("*\n", encoding="utf-8")
+        safe_sid = "".join(c if c.isalnum() or c in "-_" else "_" for c in (sid or "default"))[:64]
+        path = trace_dir / f"{safe_sid}.jsonl"
+        if path.exists() and path.stat().st_size > 2 * 1024 * 1024:
+            backup = trace_dir / f"{safe_sid}.prev.jsonl"
+            backup.unlink(missing_ok=True)
+            path.replace(backup)
+        line = json.dumps(payload, ensure_ascii=False, default=str) + "\n"
+        with path.open("a", encoding="utf-8") as fh:
+            fh.write(line)
 
     async def _run_turn_pipeline(
         self, text: str, emit: EmitFn, plan_mode: bool,
@@ -647,10 +984,22 @@ class ChatPipelineMixin:
         # 流式增量合并：emit_ev 下发给前端前先过一层缓冲，把连续的同类型增量
         # （text_delta / thinking_delta / roundtable_member_delta）拼成批量帧。
         # 其余事件在 merger 里会先冲刷缓冲再原样发出，顺序与合并前一致。
+        source_emit = getattr(emit, "_source_emit", emit)
+
         async def emit_logged(payload: dict) -> None:
             # 先记进回放缓冲再下发：连接断掉时 emit 静默失败，但帧仍留在
             # 缓冲里供重连补发（seq 记的是「发生过」而不是「送达过」）。
-            await emit(self.log_session_event(sid, payload))
+            # 若存在重连后主动续订本会话的 WS 连接，立即实时镜像推帧，避免 1.5s 轮询顿挫。
+            ev = self.log_session_event(sid, payload)
+            await emit(ev)
+            subs = list(self._session_subscribers.get(sid) or ())
+            for sub in subs:
+                if sub is source_emit or sub is emit:
+                    continue
+                try:
+                    await sub(ev)
+                except Exception:  # noqa: BLE001 - 订阅者断开不挡主推流
+                    pass
 
         merger = StreamDeltaMerger(emit_logged)
 
@@ -675,73 +1024,17 @@ class ChatPipelineMixin:
         # completed（运行中心显示“已完成”但错误摘要还在）。这里显式收集
         # 致命失败信号：ErrorEvent 与 TurnFinished(stop_reason="error")。
         turn_fail: dict[str, str] = {}
+        run_id = ""
 
         async def emit_ev(ev: dict) -> None:
             kind = ev.get("kind")
-            # 运行中心状态跟踪（best-effort：登记不存在时 update 内部 no-op）
-            if kind == "tool_call_started":
-                self.runs.update(run_id, state="tool_running",
-                                 detail="正在执行 " + str(ev.get("name") or ""))
-                # 同工具 + 同参数的再次尝试：重复劳动计数（信用分配的轮级代理）
-                _ck = (
-                    str(ev.get("name") or ""),
-                    json.dumps(ev.get("input") or {}, ensure_ascii=False,
-                               sort_keys=True, default=str)[:2000],
-                )
-                _seen = _call_seen.get(_ck, 0) + 1
-                _call_seen[_ck] = _seen
-                if _seen > 1:
-                    turn_stats["dup_tool_calls"] += 1
-            elif kind == "tool_call_finished":
-                self.runs.update(run_id, state="thinking")
-            elif kind == "permission_request":
-                self.runs.update(run_id, state="waiting_permission",
-                                 detail="等待确认：" + str(ev.get("tool_name") or ""))
-                # 权限请求推渠道（P21 剩余半边，默认关）：只提醒不审批，
-                # fire-and-forget，不拖慢确认卡出现。
-                self._fire_permission_push({**ev, "session_id": sid})
-            elif kind == "permission_resolved":
-                self.runs.update(run_id, state="thinking")
-            elif kind == "notice" and "自动重试" in str(ev.get("message") or ""):
-                self.runs.update(run_id, state="retrying",
-                                 detail=str(ev.get("message") or "")[:200])
-            elif kind == "error":
-                # 本轮出现引擎级错误：记下来供终态收口判定（不在这里直接定终态，
-                # 因为团队/圆桌降级等路径可能随后仍有可用产出）。category 是
-                # diagnostics 的分类（auth/rate_limit/context_overflow…），
-                # 事后归因比一句英文报错有用。
-                turn_fail.setdefault("error", str(ev.get("message") or "")[:300])
-                turn_fail.setdefault("category", str(ev.get("category") or ""))
-                self.runs.update(
-                    run_id, state="failed", error=str(ev.get("message") or "")[:300],
-                    detail="")
-            elif kind == "turn_finished":
-                if str(ev.get("stop_reason") or "") == "error":
-                    turn_fail.setdefault("stop_reason", "error")
-            if kind == "tool_call_finished":
-                _ms = int(ev.get("duration_ms") or 0)
-                turn_stats["tool_calls"] += 1
-                turn_stats["tool_ms"] += _ms
-                # 首次调用先占位（0ms 的瞬时工具也要有名字），之后严格更慢的才替换
-                if turn_stats["slowest_tool"] == "" or _ms > turn_stats["slowest_tool_ms"]:
-                    turn_stats["slowest_tool_ms"] = _ms
-                    turn_stats["slowest_tool"] = str(ev.get("name") or "")
-                if ev.get("is_error"):
-                    turn_stats["tool_errors"] += 1
-            elif kind == "permission_request":
-                rid = ev.get("request_id") or ""
-                if rid:
-                    _perm_pending[rid] = time.monotonic()
-            elif kind == "permission_resolved":
-                rid = ev.get("request_id") or ""
-                t0 = _perm_pending.pop(rid, None)
-                if t0 is not None:
-                    turn_stats["permission_waits"] += 1
-                    turn_stats["permission_ms"] += int((time.monotonic() - t0) * 1000)
-            # 消息边界增量落库（见 _persist_progress）：只在历史真正变化的事件上
-            # 写库，文本增量不碰 DB。用户消息与助手消息是两个用户最在意的边界，
-            # 强制写、不吃 1 秒节流——崩溃丢掉刚发的一句 / 刚答完的一段最扎眼；
-            # 工具结束与权限请求密集，仍按节流写，避免把写锁竞争放大
+            self._record_turn_event(
+                ev, sid=sid, run_id=run_id, turn_stats=turn_stats,
+                turn_fail=turn_fail, perm_pending=_perm_pending, call_seen=_call_seen,
+            )
+            await merger.send({**ev, "session_id": sid})
+            # 消息边界增量落库（见 _persist_progress）：先推帧再落盘，避免磁盘 I/O
+            # 阻塞 UI 帧下发；force=True 抗崩溃语义与轮末全量落库兜底均保持不变。
             if kind in (
                 "turn_started", "assistant_message", "tool_call_finished",
                 "turn_finished", "permission_request",
@@ -749,35 +1042,46 @@ class ChatPipelineMixin:
                 await _persist_progress(
                     force=kind in ("turn_started", "assistant_message")
                 )
-            await merger.send({**ev, "session_id": sid})
 
-        # 「用户消息」广播给其余在线客户端：轮次事件只发给发起连接，其他窗口 /
-        # 手机端此前既看不到用户消息也没有任何「有人发了话」的来源。发起连接的
-        # 前端已在 send() 里本地渲染过气泡，按对象身份排除，避免重复渲染。
-        # 重新生成（text 为空串）不广播。
-        # chat.send 在 WS 层用 request_emit 包一层以便懒绑定远程会话；包装器
-        # 仍代表同一条连接。优先取它挂载的稳定源 emitter，否则普通内部调用
-        # 仍按传入的 emit 身份排除发送方。
-        source_emit = getattr(emit, "_source_emit", emit)
-        others = [w for w in list(self.ws_emitters) if w is not source_emit]
-        if others and (text or images):
-            u_ev = {
-                "kind": "user_message", "session_id": sid, "text": text,
-                "images": [
-                    {"media_type": b.media_type, "data": b.data}
-                    for b in (images or []) if getattr(b, "type", "") == "image"
-                ],
-            }
-            for ws_emit in others:
-                try:
-                    spawn_bg(ws_emit(u_ev))
-                except RuntimeError:
-                    continue  # 无事件循环（如纯测试环境）
+        # 并行预取独立的前置只读数据（recheck_trust_before_turn 与 usage_today 闸门
+        # 已在 send() 入口同步执行完毕）：会话标题/广播、近期轮耗时校准样本、
+        # 记忆检索系统提示词（worker 线程，避免同步探测/嵌入阻塞事件循环）。
+        memory_query = self._memory_retrieval_query(text, agent)
+        if memory_query:
+            # 嵌入是增强，绝不能阻塞事件循环（memory_embed 的性能不变量）：
+            # 检索分支可能同步探测 / 嵌入 Ollama 向量，整体丢 worker 线程组装
+            # （墙钟预算在 memory_embed 内部约束，慢 Ollama 也只拖慢本轮几秒），
+            # 同时后台预热词条向量——暖齐后轮首只剩查询向量一次请求
+            schedule_warmup()
+            if runtime.ctx is not None and runtime.ctx.own:
+                # 跨项目分屏列的会话按它自己的工作目录组装
+                _sys_coro = asyncio.to_thread(
+                    self.compose_system_for, runtime.ctx.workdir,
+                    memory_query=memory_query,
+                )
+            else:
+                _sys_coro = asyncio.to_thread(
+                    self.compose_system, memory_query=memory_query,
+                )
+        else:
+            _sys_coro = None
 
-        sess_title = await self.store.get_session_title(sid)
-        if not sess_title and not regenerate:
-            sess_title = text[:40] or ("[图片]" if images else "")
-            await self.store.set_title(sid, sess_title)
+        async def _empty_recent() -> list[float]:
+            return []
+
+        async def _no_system() -> None:
+            return None
+
+        # 「用户消息」广播给其余在线客户端，并补齐空会话初始标题
+        sess_title, recent_secs, composed_system = await asyncio.gather(
+            self._broadcast_user_turn(
+                sid, text, images, source_emit, regenerate=regenerate,
+            ),
+            self._recent_turn_seconds() if (text or images) else _empty_recent(),
+            _sys_coro if _sys_coro is not None else _no_system(),
+        )
+        if composed_system is not None:
+            agent.set_system(composed_system)
 
         # 任务耗时预估：接手任务时按启发式 + 本项目近期实测给出预计区间，
         # 先于本轮任何输出事件到达，前端显示「预计 X~Y 分钟」并对照已用时。
@@ -792,7 +1096,7 @@ class ChatPipelineMixin:
                 images=len(images or []),
                 members=len(members_params or []) if (roundtable or adversarial) else 0,
                 debate_rounds=(debate_rounds or 0) if roundtable else 0,
-                recent=await self._recent_turn_seconds(),
+                recent=recent_secs,
             )
             turn_estimate = {
                 "min_seconds": est.min_seconds,
@@ -815,28 +1119,6 @@ class ChatPipelineMixin:
                 [t for t in agent.registry.all() if t.safety == Safety.READONLY]
             )
             agent.registry = readonly_registry
-        # 记忆检索化（第一期）：轮首用「本轮用户消息 + 最近对话摘要」作查询重组
-        # 系统提示词——超过 MEMORY_RETRIEVAL_THRESHOLD 的记忆只注入相关条目
-        # （tools/memory.py 的 render_memory_section）；不超过阈值（或全部 0 分）
-        # 时组装结果与原先逐字节一致，这里的 set_system 只是刷新同文本的
-        # system 消息（system 从不落库，本就每处实时生成，见 _reload_agent_history）。
-        memory_query = self._memory_retrieval_query(text, agent)
-        if memory_query:
-            # 嵌入是增强，绝不能阻塞事件循环（memory_embed 的性能不变量）：
-            # 检索分支可能同步探测 / 嵌入 Ollama 向量，整体丢 worker 线程组装
-            # （墙钟预算在 memory_embed 内部约束，慢 Ollama 也只拖慢本轮几秒），
-            # 同时后台预热词条向量——暖齐后轮首只剩查询向量一次请求
-            schedule_warmup()
-            if runtime.ctx is not None and runtime.ctx.own:
-                # 跨项目分屏列的会话按它自己的工作目录组装
-                agent.set_system(await asyncio.to_thread(
-                    self.compose_system_for, runtime.ctx.workdir,
-                    memory_query=memory_query,
-                ))
-            else:
-                agent.set_system(await asyncio.to_thread(
-                    self.compose_system, memory_query=memory_query,
-                ))
         # 团队轮例外含自动路由轮：引擎前缀一律不拼——频道消息保持用户原文
         #（§13.5 一律进频道、不做意图识别）——按 team_bound 判，不按本轮
         # flag 判（活动团队把没带标志的消息也吸进频道，前缀漏进频道文本会
@@ -1074,44 +1356,10 @@ class ChatPipelineMixin:
         except asyncio.CancelledError:
             stopped = True
             asyncio.current_task().uncancel()
-            # 二次取消（用户连点两次停止）落在这里时，persist_task 已在后台
-            # 独立继续跑。不等它完成就走 _pop_next 交棒，交棒轮自己的落库会
-            # 与这份后台旧落库并发「SELECT MAX(seq)+1 → INSERT」，撞
-            # messages(session_id, seq) 唯一约束——要么交棒轮报 IntegrityError，
-            # 要么被停轮的 INSERT 失败被 shield 回调静默吞掉、消息无声丢失。
-            # 所以必须先收割后台落库、再继续收尾与交棒；截止时间兜底防卡死，
-            # 等待期间再来的取消同样吞掉（语义已定为 stopped）。
-            deadline = time.monotonic() + _PERSIST_HARVEST_TIMEOUT
-            while not persist_task.done() and time.monotonic() < deadline:
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(persist_task),
-                        timeout=max(0.05, deadline - time.monotonic()),
-                    )
-                except asyncio.CancelledError:
-                    asyncio.current_task().uncancel()
-                except TimeoutError:
-                    pass  # 到点再看一眼：deadline 兜底，不无限等
-            if not persist_task.done():
-                # 落库卡死（如库被锁）不能拖着收尾无限等：取消后台落库，
-                # 宁可这轮消息不落库也不让排队轮永远起不来
-                persist_task.cancel()
-                obs_warning(
-                    "persist",
-                    f"turn persist harvest timed out, cancelled sid={sid}",
-                    session_id=sid,
-                )
-            elif not persist_task.cancelled():
-                exc = persist_task.exception()
-                if exc is not None:
-                    # 收割异常（不再被 shield 回调静默吞掉）：停止语义下不上抛，
-                    # 只记日志——上抛会把「停止」变成报错；消息仍在 agent 历史，
-                    # 下次正常落库可补上
-                    obs_warning(
-                        "persist",
-                        f"turn persist failed after cancel sid={sid}: {exc!r}",
-                        session_id=sid,
-                    )
+            await self._harvest_persist_task(persist_task, sid)
+
+        # 本轮若发生过上下文压缩，落盘完成后回填真实的 covered_through_seq 并入库
+        await self._persist_pending_compaction(agent, sid)
 
         # 对抗报告的消息序号在落库时才回填（AssistantMessage 事件先于落库发出，
         # 事件里 seq 为空）：收尾后从本轮新增消息里取回来随响应下发，前端据此
@@ -1123,114 +1371,14 @@ class ChatPipelineMixin:
                     adv_seq = int(m.seq)
                     break
 
-        # 运行中心终态收口：取消 → cancelled；异常 → failed（带可重试标记）；
-        # 引擎级错误（ErrorEvent / TurnFinished stop_reason=error）→ failed；
-        # 正常 → completed。团队/圆桌/对抗轮也按同一口径（meta.status 已带取消）。
-        # 只有“真的没跑完”的运行才允许重发（RETRYABLE_STATES 另在 retryable_run 强校验）。
-        run_final_state = "completed"
-        if stopped:
-            run_final_state = "cancelled"
-        elif turn_exc is not None:
-            run_final_state = "failed"
-        elif "cancelled" in (
-            (tm_meta or {}).get("status"),
-            (rt_meta or {}).get("status"),
-            (adv_meta or {}).get("status"),
-        ):
-            run_final_state = "cancelled"
-        elif turn_fail:
-            # Agent 已把 Provider 异常吞成 ErrorEvent：外层无异常但本轮确实失败
-            run_final_state = "failed"
-        # 工具报错不单独判失败：模型可能靠后续调用或文字回答救回来。
-        # （旧分支 tool_errors and not tool_calls 永远不成立——两者在同一处累加）
-        run_error = (
-            (type(turn_exc).__name__ + ": " + str(turn_exc)[:200]) if turn_exc
-            else (turn_fail.get("error") or None)
+        await self._finalize_turn_records(
+            sid, run_id, agent,
+            new_msgs=new_msgs, turn_stats=turn_stats, turn_fail=turn_fail,
+            turn_exc=turn_exc, stopped=stopped, rt_meta=rt_meta,
+            tm_meta=tm_meta, adv_meta=adv_meta, turn_t0=turn_t0,
+            tin0=tin0, tout0=tout0, tcached0=tcached0,
+            wants_title=wants_title, text=text,
         )
-        self.runs.update(
-            run_id, state=run_final_state,
-            error=run_error,
-            # 终态把过程文案清掉：否则「已完成」的行下面还挂着
-            # 「正在执行 read_file」的残留（旧 runs.json 不迁移，只保证新轮正确）
-            detail="",
-            tools_used=turn_stats["tool_calls"],
-        )
-
-        # 用量记录：本轮实际消耗的输入/输出 tokens（含缓存命中数，费用按缓存价拆算）
-        # 服务 / 模型取这一轮 Agent 实际持有的 provider：会话级模型覆盖、产线级
-        # 模型（定时任务）都是独立 provider 实例，不能记成全局「当前服务」。
-        try:
-            prov = getattr(agent, "provider", None)
-            # 轮级质量口径（v14）：引擎级失败（异常 / ErrorEvent / stop_reason=error）
-            # 算 failed；用户主动停止不算——那是人走的，不是模型跑挂的。
-            turn_failed = bool(turn_exc) or bool(turn_fail)
-            await self.store.add_usage(
-                sid,
-                getattr(prov, "name", "") or self.provider_name,
-                getattr(prov, "model", "") or self.provider_model,
-                agent.total_in_tokens - tin0, agent.total_out_tokens - tout0,
-                agent.total_cached_tokens - tcached0,
-                tool_calls=turn_stats["tool_calls"],
-                tool_errors=turn_stats["tool_errors"],
-                failed=1 if turn_failed else 0,
-            )
-        except Exception:  # noqa: BLE001
-            pass
-        # 预算告警：越线档位经渠道推一条（内部不抛、推送 spawn_bg 不阻塞收尾）
-        await self._check_budget_alerts()
-
-        # 结构化耗时记录：回答「这轮为什么慢」
-        # （总耗时 / 工具次数与最慢工具 / 权限等待——这几项最容易看出卡在哪一段）。
-        try:
-            obs_info(
-                "turn",
-                f"turn finished sid={sid}",
-                session_id=sid,
-                duration_ms=int((time.monotonic() - turn_t0) * 1000),
-                stopped=stopped or None,
-                roundtable=bool(rt_meta) or None,
-                adversarial=bool(adv_meta) or None,
-                team=bool(tm_meta) or None,
-                tool_calls=turn_stats["tool_calls"] or None,
-                tool_ms=turn_stats["tool_ms"] or None,
-                tool_errors=turn_stats["tool_errors"] or None,
-                dup_tool_calls=turn_stats["dup_tool_calls"] or None,
-                slowest_tool=turn_stats["slowest_tool"] or None,
-                slowest_tool_ms=turn_stats["slowest_tool_ms"] or None,
-                permission_waits=turn_stats["permission_waits"] or None,
-                permission_ms=turn_stats["permission_ms"] or None,
-                in_tokens=agent.total_in_tokens - tin0 or None,
-                out_tokens=agent.total_out_tokens - tout0 or None,
-                # 只记类名会丢掉「为什么失败」：附上前 200 字；Agent 内部
-                # 吞掉的失败（ErrorEvent / stop_reason=error）带错误类别
-                error=(
-                    f"{type(turn_exc).__name__}: {str(turn_exc)[:200]}"
-                    if turn_exc else (
-                        ": ".join(
-                            x for x in (
-                                turn_fail.get("category"), turn_fail.get("error")
-                            ) if x
-                        )[:300] or None
-                    )
-                ),
-            )
-        except Exception:  # noqa: BLE001 - 日志不偿能影响主流程
-            pass
-
-        # 首轮对话：后台用模型生成简短标题（8-12 字），替换首行截断文本
-        if wants_title and self.provider is not None and sid not in self._titling:
-            first_user = text
-            first_reply = next(
-                (m.text.strip() for m in new_msgs if m.role == "assistant" and m.text.strip()), ""
-            )
-            if first_user:
-                spawn_bg(
-                    self._auto_title(sid, first_user, first_reply)
-                )
-
-        # 记忆二期：轮次收尾后抽「值得长期记住」的候选（开关默认关；
-        # spawn_bg + 失败静默 + 按会话单飞都在方法内，绝不影响主流程）
-        self.schedule_turn_distill(sid, new_msgs)
 
         # 本轮改动了文件 → 存检查点（落盘 + 内存索引）；结果里带给前端做「撤销本轮改动」。
         # 检查点库按会话所属项目取（跨项目分屏列的快照落它自己项目的目录树，
@@ -1296,6 +1444,7 @@ class ChatPipelineMixin:
         if runtime.run_task is asyncio.current_task():
             runtime.run_task = None
         # 兜底：交棒之后、释放标志前后又进来了排队请求 → 这里再拉起一次并广播
+        handed_off2 = False
         if runtime.queue and (runtime.run_task is None or runtime.run_task.done()):
             handed_off2 = _pop_next()
             try:
@@ -1315,6 +1464,8 @@ class ChatPipelineMixin:
                 },
                 exclude=getattr(emit, "_source_emit", emit),
             )
+        if not handed_off and not handed_off2:
+            self._session_subscribers.pop(sid, None)
         if turn_exc is not None:
             raise turn_exc  # 收尾已做完，原样上抛交给 WS 层
         return result
@@ -1357,3 +1508,38 @@ class ChatPipelineMixin:
                     pass
             return True
         return False
+
+    async def cancel_queued(
+        self, session_id: str | None = None, index: int = -1,
+    ) -> dict:
+        """移除指定会话排队中的待执行轮次；无会话时查基底队列。"""
+        sid = str(session_id or "").strip() or (self.session.id if self.session else "")
+        rt = self.runtimes.get(sid) if sid else None
+        queue = rt.queue if rt is not None else self._base_queue
+        idx = int(index)
+        removed_text = ""
+        if not queue:
+            return {"cancelled": False, "pending": 0, "session_id": sid}
+        target_idx = idx if (0 <= idx < len(queue)) else (len(queue) - 1)
+        item = queue.pop(target_idx)
+        removed_text = item.text
+        item.resolve({
+            "done": True,
+            "stopped": True,
+            "cancelled_queued": True,
+            "session_id": sid,
+        })
+        running_now = bool(rt and rt.run_task and not rt.run_task.done())
+        pending = len(queue) + (1 if running_now else 0)
+        q_ev = QueueUpdated(pending=pending, session_id=sid).model_dump()
+        for ws_emit in list(self.ws_emitters):
+            try:
+                spawn_bg(ws_emit(q_ev))
+            except RuntimeError:
+                break
+        return {
+            "cancelled": True,
+            "text": removed_text,
+            "pending": pending,
+            "session_id": sid,
+        }

@@ -380,8 +380,8 @@ HISTORY_CHUNK = 100
 HISTORY_EARLIER_MAX = 500
 
 
-def _msg_brief(m: Message) -> dict:
-    """历史消息的轻量 JSON（前端渲染历史用）：role + 文本 + 图片占位；工具轮略。
+def _msg_brief(m: Message, tool_results: dict[str, dict] | None = None) -> dict:
+    """历史消息的轻量 JSON（前端渲染历史用）：role + 文本 + 图片占位 + 工具调用摘要。
 
     图片只带占位（media_type/seq/index），不带 base64 本体——boot/切会话此前
     把整个会话的历史原图整包下发，截图多的会话一次几十 MB；前端进入视口时
@@ -389,18 +389,34 @@ def _msg_brief(m: Message) -> dict:
     """
     ordinal = 0
     images: list[dict] = []
+    tool_uses: list[dict] = []
     for b in m.content:
-        if getattr(b, "type", "") == "image":
+        btype = getattr(b, "type", "")
+        if btype == "image":
             images.append(
                 {"media_type": b.media_type, "seq": m.seq,
                  "index": ordinal, "placeholder": True}
             )
             ordinal += 1
+        elif btype == "tool_use":
+            res = (tool_results or {}).get(getattr(b, "id", "")) or {}
+            entry: dict = {
+                "id": b.id,
+                "name": b.name,
+                "input": b.input,
+            }
+            if res:
+                entry["preview"] = res.get("preview", "")
+                entry["is_error"] = bool(res.get("is_error", False))
+                if res.get("truncated"):
+                    entry["truncated"] = True
+            tool_uses.append(entry)
     return {
         "role": m.role,
         "text": m.text,
         "seq": m.seq,
         "images": images,
+        "tool_uses": tool_uses,
         "roundtable": m.roundtable,
         # 对抗轮元数据同样必须随历史下发：前端的历史回放靠它重建审查卡
         # （buildAdvReplayCard 读 m.adversarial）。只带实时响应的话，刷新或
@@ -430,7 +446,9 @@ def _msg_brief(m: Message) -> dict:
     }
 
 
-def _window_briefs(ua: list[Message]) -> tuple[list[dict], int, int]:
+def _window_briefs(
+    ua: list[Message], tool_results: dict[str, dict] | None = None,
+) -> tuple[list[dict], int, int]:
     """全量 user/assistant 列表就地窗口化：返回 (尾部 briefs, 总数, 窗口前条数)。
 
     resume 路径的历史已为 runtime 全量装配（模型上下文需要，省不掉），回包
@@ -438,7 +456,7 @@ def _window_briefs(ua: list[Message]) -> tuple[list[dict], int, int]:
     一致：窗口之前还有多少条 user/assistant（0 = 已经是最早）。"""
     total = len(ua)
     start = max(0, total - HISTORY_SYNC_LIMIT)
-    return [_msg_brief(m) for m in ua[start:]], total, start
+    return [_msg_brief(m, tool_results) for m in ua[start:]], total, start
 
 
 
@@ -601,6 +619,9 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         self._teams_interrupted: dict[str, dict] = {}
         self._load_team_state()
         self.ws_emitters: list = []  # 在线 WS 连接的 emit 函数（提醒/日程广播用）
+        # 断线重连实时续订：session_id → 重连后主动订阅在途轮次的 WS emit 列表
+        # （只在这轮运行期间补流式帧，pending=0 收口后自动摘除，不串到普通多窗语义）
+        self._session_subscribers: dict[str, list] = {}
         # 事件回放（断线重连补帧）：seq 全局单调，缓冲按会话只保留当前轮
         self._event_seq = 0
         self._event_logs: dict[str, deque] = {}
@@ -671,6 +692,8 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         # D1 只读或经 accessor。
         self._titling: set[str] = set()  # 正在自动生成标题的会话
         self._manually_named: set[str] = set()  # 用户手改过名字的会话（自动标题让路）
+        self._shutting_down = False
+        self._idle_waking_sids: set[str] = set()  # 后台子代理完成后的空闲自动唤醒单飞锁
         # 适用「新会话默认模型」的会话 → 创建时刻的 (服务, 模型) 快照：
         # 只在创建时偏好已生效才记，三段解析与 runtime 实际挂的 provider 都按
         # 同一份快照回读（读时再验偏好会把「先建会话、后设偏好」的会话追溯成
@@ -843,10 +866,83 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
             use_ripgrep=self.cfg.search.use_ripgrep,
             permission_timeout_s=self.cfg.permission_timeout_s,
             drift_check_steps=self.cfg.agent.drift_check_steps,
+            fallback_provider_factory=self._build_turn_fallback_provider,
         )
         agent.on_provider_ok = self._provider_on_ok
         agent.on_provider_error = self._provider_on_error
         return agent
+
+    def _build_turn_fallback_provider(self) -> Provider | None:
+        """为运行中的单 Agent 轮次按配置构建备用 Provider（供流式失败就地切替）。"""
+        target = self._fallback_target()
+        if target is None:
+            return None
+        fname, fmodel = target
+        try:
+            return self._build_provider(fname, fmodel or None)
+        except Exception as e:  # noqa: BLE001
+            obs_warning("provider", f"turn fallback build failed {fname}:{fmodel}: {e}")
+            return None
+
+    def _on_subagent_terminal_wake(self, session_id: str, _rec) -> None:
+        """后台子代理终态回调：若该会话当前全部任务收尾且对话空闲，调度一次自动唤醒汇报。"""
+        if self._shutting_down or not self.cfg.agent.idle_wake_subagents:
+            return
+        if not session_id or session_id in self._idle_waking_sids:
+            return
+        if not self.ws_emitters:
+            return
+        if self.provider is None or getattr(self.provider, "demo_mode", False):
+            return
+        rt = self.runtimes.get(session_id)
+        if rt is None:
+            return
+        if rt.run_task is not None and not rt.run_task.done():
+            return
+        if rt.queue or getattr(rt.agent, "_pending", None) or getattr(rt.agent, "_turn_active", False):
+            return
+        tm = rt.ctx.tasks if (rt.ctx is not None and rt.ctx.own and rt.ctx.tasks is not None) else self.tasks
+        if tm is None or tm.has_active_for_session(session_id):
+            return
+        if not getattr(tm, "_turn_notes", {}).get(session_id):
+            return
+        self._idle_waking_sids.add(session_id)
+        spawn_bg(self._wake_idle_session_for_subagents(session_id))
+
+    async def _wake_idle_session_for_subagents(self, session_id: str) -> None:
+        """后台子代理在会话空闲时全部完成：自动拉起一轮总结汇报给用户。"""
+        try:
+            await asyncio.sleep(0.05)  # 让调用栈先从 TaskManager._on_terminal 彻底返回
+            if self._shutting_down:
+                return
+            rt = self.runtimes.get(session_id)
+            if rt is None:
+                return
+            if (rt.run_task is not None and not rt.run_task.done()) or rt.queue:
+                return
+            if getattr(rt.agent, "_pending", None) or getattr(rt.agent, "_turn_active", False):
+                return
+            tm = (
+                rt.ctx.tasks
+                if (rt.ctx is not None and rt.ctx.own and rt.ctx.tasks is not None)
+                else self.tasks
+            )
+            if tm is None or tm.has_active_for_session(session_id):
+                return
+            if not getattr(tm, "_turn_notes", {}).get(session_id):
+                return
+            wake_prompt = (
+                "（系统自动唤醒：此前派发的后台子代理任务已全部结束。"
+                "请立即调用 check_task 获取报告并向用户清楚汇报结果与后续建议。）"
+            )
+            async def _wake_emit(ev: dict) -> None:
+                self._ws_broadcast(ev)
+
+            await self.send(wake_prompt, _wake_emit, session_id=session_id)
+        except Exception as e:  # noqa: BLE001
+            obs_warning("subagent_wake", f"idle wake failed sid={session_id}: {e}", session_id=session_id)
+        finally:
+            self._idle_waking_sids.discard(session_id)
 
     def _provider_on_ok(self, name: str) -> None:
         """Agent 循环上报「模型调用成功」：健康灯转绿（延迟拿不到精确值，记 0）。"""
@@ -960,6 +1056,7 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
                 max_concurrent=self.cfg.subagent_max_concurrent,
                 usage_recorder=self._record_subagent_usage,
                 event_emitter=self._ws_broadcast,
+                idle_wake_callback=self._on_subagent_terminal_wake,
                 state_path=skysheep_home() / "subagent_tasks.json",
                 job_containment=self.cfg.shell.job_containment,
                 sandbox_level=self.cfg.shell.sandbox_level,
@@ -1308,6 +1405,32 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         buf.append(ev)
         return ev
 
+    def subscribe_session_events(self, session_id: str, emit_fn) -> None:
+        """把重连后的 WS emit 登记为指定会话在途轮次的实时订阅者。"""
+        if not session_id or emit_fn is None:
+            return
+        subs = self._session_subscribers.setdefault(session_id, [])
+        if emit_fn not in subs:
+            subs.append(emit_fn)
+
+    def unsubscribe_emitter(self, emit_fn) -> None:
+        """WS 断开时从全部会话订阅列表中清理该连接的 emitter。"""
+        if emit_fn is None:
+            return
+        for sid in list(self._session_subscribers):
+            subs = self._session_subscribers[sid]
+            if emit_fn in subs:
+                subs[:] = [e for e in subs if e is not emit_fn]
+            if not subs:
+                self._session_subscribers.pop(sid, None)
+
+    def session_is_running(self, session_id: str) -> bool:
+        """会话此刻是否有正在运行的交互轮次。"""
+        if not session_id:
+            return False
+        rt = self.runtimes.get(session_id)
+        return bool(rt and rt.run_task and not rt.run_task.done())
+
     def replay_events(
         self, session_id: str, after_seq: int = 0, limit: int = 1000,
     ) -> dict:
@@ -1329,6 +1452,7 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
             "events": events[-max(1, int(limit)):],
             "gap": gap,
             "latest_seq": int(buf[-1].get("ev_seq") or 0) if buf else 0,
+            "running": self.session_is_running(session_id),
         }
 
     # ---- 生命周期 ----
@@ -1667,7 +1791,11 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
                 registry.register(PipelineWriteTool(
                     self.store, lambda: self.project.id, lambda: self.tasks,
                 ))
+        defer_thresh = getattr(getattr(self.cfg, "agent", None), "mcp_defer_threshold", 8)
+        defer_mcp = defer_thresh > 0 and len(self.mcp_tools) > defer_thresh
         for t in self.mcp_tools:
+            if hasattr(t, "defer_loading"):
+                t.defer_loading = defer_mcp
             registry.register(t)
         # Mod 注册的工具（Claude 兼容模式）：handler 在 Node 侧，这里只是转调包装。
         # 一律 DANGEROUS 分级（第三方代码 + 无沙箱），不会因 Mod 自报 safety 免确认。
@@ -1700,6 +1828,7 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
             rt.agent.registry = self._build_full_registry(rt.recorder, ctx=rt.ctx)
 
     async def shutdown(self) -> None:
+        self._shutting_down = True
         # 崩溃哨兵在收尾一进来就清：这里是一切退出路径（uvicorn lifespan、
         # 程序内更新 apply_update 的直接调用）的必经点，且清在开头——收尾链
         # 越靠后越容易被截断（桌面壳给优雅退出只留 1.5s 上限、更新路径随后
@@ -1819,12 +1948,15 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         )
         msgs, total, offset = await self.store.load_messages_window(
             session_id, limit=HISTORY_SYNC_LIMIT)
+        tool_results = await self.store.load_tool_results_for_messages(session_id, msgs)
+        compactions = await self.store.list_compactions(session_id)
         return {
             "id": sess.id, "title": sess.title, "summary": sess.summary,
             "interactive": interactive,
-            "messages": [_msg_brief(m) for m in msgs],
+            "messages": [_msg_brief(m, tool_results) for m in msgs],
             "messages_total": total,
             "messages_offset": offset,
+            "compactions": compactions,
         }
 
     async def session_messages_earlier(self, params: dict, local: bool = True) -> dict:
@@ -1863,9 +1995,10 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         limit = max(1, min(limit, HISTORY_EARLIER_MAX))
         msgs, total, offset = await self.store.load_messages_window(
             sid, before_seq=before_seq, limit=limit)
+        tool_results = await self.store.load_tool_results_for_messages(sid, msgs)
         return {
             "session_id": sess.id,
-            "messages": [_msg_brief(m) for m in msgs],
+            "messages": [_msg_brief(m, tool_results) for m in msgs],
             "messages_total": total,
             "messages_offset": offset,
             "has_more": offset > 0,
@@ -2071,12 +2204,16 @@ class ServerBackend(AutomationMixin, ChannelsMixin, MemoryMixin,
         if self.session is not None:
             msgs, total, offset = await self.store.load_messages_window(
                 self.session.id, limit=HISTORY_SYNC_LIMIT)
+            tool_results = await self.store.load_tool_results_for_messages(
+                self.session.id, msgs)
+            compactions = await self.store.list_compactions(self.session.id)
             boot_session = {
                 "id": self.session.id, "title": self.session.title,
                 "summary": getattr(self.session, "summary", ""),
-                "messages": [_msg_brief(m) for m in msgs],
+                "messages": [_msg_brief(m, tool_results) for m in msgs],
                 "messages_total": total,
                 "messages_offset": offset,
+                "compactions": compactions,
             }
         return {
             "version": __version__,

@@ -52,19 +52,24 @@ PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 # 窗口，WebView2 会把它当成历史导航执行——桌面壳只有一页，就地吞掉。pywebview
 # 已经关掉 WebView2 的直接操作边滑（IsSwipeNavigationEnabled=False），这里堵的
 # 是绕过它的系统注入路径。
+_WM_SIZE = 0x0005
+_WM_SETTINGCHANGE = 0x001A
+_WM_THEMECHANGED = 0x031A
 _WM_APPCOMMAND = 0x0319
 _APPCOMMAND_BROWSER_BACKWARD = 1
 _APPCOMMAND_BROWSER_FORWARD = 2
 _GWLP_WNDPROC = -4
 _NAV_HOOKS: list = []  # 持有回调与旧窗口过程引用：局部量被 GC 会让窗口过程悬空崩溃
+_THEME_REFRESH_EVENT = threading.Event()
 
 _MUTEX_HANDLE = None
 _LAUNCH_T0 = time.monotonic()  # 启动计时基准：日志里记录"窗口多久后可见"
 
 
-def _install_no_history_nav(hwnd: int) -> None:
-    """子类化主窗口过程，吞掉 APPCOMMAND 后退/前进。失败不致命：还有 app.js 的
-    历史哨兵、启动页自愈与导航看守三层兜底。"""
+def _install_no_history_nav(hwnd: int, on_theme_change=None) -> None:
+    """子类化主窗口过程：吞掉 APPCOMMAND 后退/前进，并在系统主题/尺寸变化时
+    可选触发标题栏重刷回调（如 _THEME_REFRESH_EVENT.set）。失败不致命：还有
+    app.js 的历史哨兵、启动页自愈与导航看守三层兜底。"""
     import ctypes
 
     user32 = ctypes.windll.user32
@@ -84,13 +89,23 @@ def _install_no_history_nav(hwnd: int) -> None:
     user32.CallWindowProcW.restype = ctypes.c_ssize_t
 
     old: list[int] = []
+    theme_lock = threading.Lock()
 
     def _proc(h, msg, wparam, lparam):
         if msg == _WM_APPCOMMAND:
             cmd = (lparam >> 16) & 0xFFF
             if cmd in (_APPCOMMAND_BROWSER_BACKWARD, _APPCOMMAND_BROWSER_FORWARD):
                 return 0  # 吞掉：不转交原窗口过程
-        return user32.CallWindowProcW(old[0], h, msg, wparam, lparam)
+        ret = user32.CallWindowProcW(old[0], h, msg, wparam, lparam)
+        if on_theme_change is not None and msg in (_WM_SETTINGCHANGE, _WM_THEMECHANGED, _WM_SIZE):
+            if theme_lock.acquire(blocking=False):
+                try:
+                    on_theme_change()
+                except Exception:  # noqa: BLE001
+                    pass
+                finally:
+                    theme_lock.release()
+        return ret
 
     new_proc = wnd_proc_type(_proc)
     old.append(user32.GetWindowLongPtrW(hwnd, _GWLP_WNDPROC))
@@ -1076,11 +1091,13 @@ def _start_theme_watchdog(window) -> None:
             time.sleep(0.1)
         _paint()
         while True:
-            time.sleep(1.0)
+            _THEME_REFRESH_EVENT.wait(5.0)
+            _THEME_REFRESH_EVENT.clear()
             cur = wintheme.current_theme_mode()
             if cur != last:
                 _log(f"主题看板：主题变化 {last} → {cur}（apply_theme 回写）")
-            # 每秒重设自管标题栏颜色：DWM 在窗口最大化/还原、系统主题重绘等时机
+            # 收到 WM_SETTINGCHANGE / WM_THEMECHANGED / WM_SIZE 立即重刷，平时每 5 秒
+            # 兜底重设一次自管标题栏颜色：DWM 在窗口最大化/还原、系统主题重绘等时机
             # 可能把 DWMWA_CAPTION_COLOR 画回系统默认色（深色系统下是黑），
             # pywebview 也会按系统深色模式设沉浸式深色标志。同值重设无视觉变化，
             # 成本可忽略；主题真的变了才动底色与图标。
@@ -1626,8 +1643,11 @@ def _run_windowed() -> int:
             pass
         try:
             if window.native is not None:
-                _install_no_history_nav(int(window.native.Handle.ToInt64()))
-                _log("窗口过程已挂 APPCOMMAND 后退/前进吞并")
+                _install_no_history_nav(
+                    int(window.native.Handle.ToInt64()),
+                    on_theme_change=_THEME_REFRESH_EVENT.set,
+                )
+                _log("窗口过程已挂 APPCOMMAND 后退/前进吞并与主题重刷通知")
         except Exception as exc:  # noqa: BLE001
             # 吞不掉系统注入就降级：还有 app.js 哨兵、启动页自愈与导航看守。失败留痕——
             # 这条路径挂了，鼠标侧键与系统注入的后退就是真会导航的，不能再静默

@@ -27,6 +27,10 @@ REPEAT_WARN_AT = 2
 REPEAT_BLOCK_AT = 4
 # 同一工具连续返回同一句错误达到 N 次时，本轮暂停该工具
 FAILURE_BLOCK_AT = 5
+# 同一目标路径连续编辑/写入达到此次数且来回震荡时给出收敛提醒（不阻断）
+EDIT_THRASH_WARN_AT = 6
+# 连续纯只读检索无进展达到此次数时给出周期性提醒（不阻断）
+READONLY_STREAK_WARN_AT = 16
 # 单轮指纹表上限：超长轮次（几十次工具调用）不无限占内存
 MAX_ENTRIES = 200
 # 计算指纹时参数 JSON 的硬上限（防御性：极端大参数不参与完整哈希）
@@ -68,11 +72,17 @@ class LoopGuard:
     _entries: dict[str, _Entry] = field(default_factory=dict)
     _err_streak: dict[tuple[str, str], int] = field(default_factory=dict)
     _disabled: dict[str, str] = field(default_factory=dict)
+    _target_edit_counts: dict[str, int] = field(default_factory=dict)
+    _target_edit_history: dict[str, list[str]] = field(default_factory=dict)
+    _readonly_streak: int = 0
 
     def reset(self) -> None:
         self._entries.clear()
         self._err_streak.clear()
         self._disabled.clear()
+        self._target_edit_counts.clear()
+        self._target_edit_history.clear()
+        self._readonly_streak = 0
 
     def before(self, name: str, args: dict) -> str | None:
         """执行前判定。返回非空字符串表示拦下，内容直接回灌给模型。"""
@@ -88,7 +98,10 @@ class LoopGuard:
             )
         return None
 
-    def after(self, name: str, args: dict, result: str, is_error: bool) -> str:
+    def after(
+        self, name: str, args: dict, result: str, is_error: bool,
+        *, readonly: bool | None = None,
+    ) -> str:
         """执行后登记。返回要追加到工具结果尾部的提示（可为空串）。"""
         fp = fingerprint(name, args)
         entry = self._entries.get(fp)
@@ -122,9 +135,44 @@ class LoopGuard:
             for key in [k for k in self._err_streak if k[0] == name]:
                 del self._err_streak[key]
 
+        notes: list[str] = []
         if entry.same_streak >= self.repeat_warn_at - 1 and entry.same_streak > 0:
-            return (
+            notes.append(
                 f"（提示：本轮第 {entry.count} 次以相同参数调用 `{name}`，"
                 "返回结果与前次完全相同。若没有获得新信息，请换一种做法。）"
             )
-        return ""
+
+        # 语义收敛检测（软提醒）：同一文件来回改写震荡（A->B->A->B）或连续过多只读检索无输出
+        if readonly is False and isinstance(args, dict):
+            self._readonly_streak = 0
+            target = str(args.get("path") or args.get("destination") or "").strip()
+            if target and not is_error:
+                cnt = self._target_edit_counts.get(target, 0) + 1
+                self._target_edit_counts[target] = cnt
+                hist = self._target_edit_history.setdefault(target, [])
+                hist.append(fp)
+                if len(hist) > 6:
+                    del hist[:-6]
+                oscillating = (
+                    len(hist) >= 4
+                    and hist[-1] == hist[-3]
+                    and hist[-2] == hist[-4]
+                    and hist[-1] != hist[-2]
+                )
+                if oscillating or cnt >= EDIT_THRASH_WARN_AT:
+                    reason = "出现 A→B→A 来回改写震荡" if oscillating else f"已累计修改 {cnt} 次"
+                    notes.append(
+                        f"（收敛提醒：本轮对 `{target}` {reason}，"
+                        "建议先通读相关代码或运行验证命令确认根因后再修改。）"
+                    )
+        elif readonly is True:
+            self._readonly_streak += 1
+            if (
+                self._readonly_streak >= READONLY_STREAK_WARN_AT
+                and (self._readonly_streak - READONLY_STREAK_WARN_AT) % 8 == 0
+            ):
+                notes.append(
+                    f"（进展提醒：本轮已连续进行 {self._readonly_streak} 次只读调用，"
+                    "若已收集到关键信息请先给出结论或进入修改阶段。）"
+                )
+        return "\n".join(notes)

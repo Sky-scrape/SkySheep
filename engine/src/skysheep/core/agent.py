@@ -17,13 +17,14 @@ import asyncio
 import copy
 import itertools
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 
 from .. import obs
 from ..events import (
     AgentEvent,
     AssistantMessage,
+    CompactionEvent,
     ErrorEvent,
     ModUI,
     NoticeEvent,
@@ -63,8 +64,17 @@ from ..security.gate import (
     normalize_decision,
 )
 from ..sources import SourceRegistry
-from ..tools.base import Safety, Tool, ToolContext, ToolError, ToolRegistry, truncate_output
-from .context import compact_history, estimate_tokens
+from ..tools.base import (
+    Safety,
+    Tool,
+    ToolContext,
+    ToolError,
+    ToolRegistry,
+    spill_tool_output,
+    truncate_output,
+)
+from ..tools.search_tools import SearchToolsTool
+from .context import compact_history, estimate_tokens, prune_stale_tool_results
 from .effort import resolve_auto_effort
 from .loop_guard import LoopGuard
 
@@ -126,6 +136,10 @@ class Agent:
         # 接力执行轮（接力模式设计 §4 第一条）：主副屏 worker 开轮时置位，
         # 工具上下文据此拒绝可派生自主执行的参数（shell 的 background=true）
         relay_execution: bool = False,
+        # 轮内备用模型构造器（流式失败耗尽重试时自动切换同一轮续跑）
+        fallback_provider_factory: Callable[[], Provider | None] | None = None,
+        # 单个工具执行的兜底超时（秒，0 = 不额外设限）：防止外部 MCP/自定义工具永久挂起
+        tool_timeout_s: float = 180.0,
     ) -> None:
         self.provider = provider
         self.registry = registry
@@ -168,7 +182,12 @@ class Agent:
         self.permission_timeout_s = max(0.0, float(permission_timeout_s or 0.0))
         # 计划锚点自检间隔（步）：0 = 关。见构造参数注释。
         self.drift_check_steps = max(0, int(drift_check_steps))
+        self.fallback_provider_factory = fallback_provider_factory
+        self.tool_timeout_s = max(0.0, float(tool_timeout_s or 0.0))
         self.history: list[Message] = []
+        self._unlocked_tools: set[str] = set()
+        self._search_tool: SearchToolsTool | None = None
+        self._search_tool_reg: ToolRegistry | None = None
         self._pending: dict[str, PendingPermission] = {}
         # 「引导」收件箱：一轮运行中用户补的话，不排队等下一轮，而是在下一次
         # 模型调用前插入当前历史（对标 ZCode / Codex 的 steer）。只在
@@ -195,6 +214,14 @@ class Agent:
         self._turn_tools_used = 0
         self._turn_tools_total_ms = 0
         self._turn_model_retries = 0
+        self._turn_masked_results = 0
+        self._turn_tool_spills = 0
+        self._turn_overflow_recoveries = 0
+        self._turn_fallback_switches = 0
+        self._turn_cache_hits = 0
+        self._turn_cache_calls = 0
+        self._cache_invalidations: list[str] = []
+        self._turn_trace_steps: list[dict] = []
         # 供应商健康上报钩子（ServerBackend 注入）：
         # on_provider_ok(name, latency_ms) / on_provider_error(name, ErrorDiagnosis)
         # Agent 不关心存不存在，None 时直接跳过。
@@ -233,14 +260,52 @@ class Agent:
         return max(self._ctx_cache, self.last_prompt_tokens)
 
     def set_system(self, text: str) -> None:
-        self._ctx_cache_fp = None
         if self.history and self.history[0].role == "system":
+            if self.history[0].text == text:
+                return
+            self._ctx_cache_fp = None
+            if len(self.history) > 1:
+                self.note_cache_invalidation("system_changed")
             self.history[0] = Message.system(text)
         else:
+            self._ctx_cache_fp = None
             self.history.insert(0, Message.system(text))
 
     def load_history(self, messages: list[Message]) -> None:
         self.history = list(messages)
+        self.last_prompt_tokens = 0
+        self._ctx_cache_fp = None
+
+    def note_cache_invalidation(self, reason: str) -> None:
+        """记录导致前缀缓存可能失效的原因，供轮末观测归因。"""
+        reasons = getattr(self, "_cache_invalidations", None)
+        if isinstance(reasons, list) and reason and reason not in reasons:
+            reasons.append(reason)
+
+    def _ensure_search_tool(self) -> SearchToolsTool:
+        if self._search_tool is None or self._search_tool_reg is not self.registry:
+            self._search_tool = SearchToolsTool(self.registry, self._unlocked_tools)
+            self._search_tool_reg = self.registry
+        return self._search_tool
+
+    def _active_tool_schemas(self) -> list[dict]:
+        """存在延迟工具时仅暴露核心工具 + 已激活工具 + search_tools；无延迟工具则零开销原样返回。"""
+        if not self.registry.has_deferred():
+            return self.registry.schemas()
+        schemas = self.registry.schemas(unlocked=self._unlocked_tools)
+        if self.registry.get("search_tools") is None:
+            schemas.append(self._ensure_search_tool().to_schema())
+        return schemas
+
+    def _resolve_tool(self, name: str) -> Tool | None:
+        tool = self.registry.get(name)
+        if tool is not None:
+            if getattr(tool, "defer_loading", False):
+                self._unlocked_tools.add(name)
+            return tool
+        if name == "search_tools" and self.registry.has_deferred():
+            return self._ensure_search_tool()
+        return None
 
     def respond_permission(self, request_id: str, decision: str) -> bool:
         """前端对 PermissionRequest 的回复。返回是否成功投递。
@@ -426,6 +491,14 @@ class Agent:
         self._turn_tools_used = 0
         self._turn_tools_total_ms = 0
         self._turn_model_retries = 0
+        self._turn_masked_results = 0
+        self._turn_tool_spills = 0
+        self._turn_overflow_recoveries = 0
+        self._turn_fallback_switches = 0
+        self._turn_cache_hits = 0
+        self._turn_cache_calls = 0
+        self._cache_invalidations = []
+        self._turn_trace_steps = []
         iterations = 0
         stop_reason = "max_iterations"  # 正常结束时在 break 前改为 end_turn
 
@@ -509,16 +582,36 @@ class Agent:
         finished_by_error = False
         self.last_turn_failed = False
 
-        # 0. 上下文压缩：占用达到「上限 × 触发比例」时，先用摘要替换旧历史
+        async def _shrink_context(
+            keep_recent: int, *, force_compact: bool = False,
+        ) -> tuple[int, CompactionEvent | None]:
+            """先零成本折叠旧工具输出（Observation Masking），仍超限再调用有损压缩。"""
+            masked = prune_stale_tool_results(
+                self,
+                keep_recent=max(4, keep_recent),
+                min_result_chars=400 if force_compact else 1_200,
+            )
+            if masked > 0:
+                self._turn_masked_results += masked
+            comp_ev: CompactionEvent | None = None
+            limit = self.context_limit_tokens * self.compaction_trigger
+            if force_compact or self.used_context_tokens() > limit:
+                comp_ev = await compact_history(self, keep_recent=keep_recent)
+            return masked, comp_ev
+
+        # 0. 上下文压缩：占用达到「上限 × 触发比例」时，先折叠旧工具结果、再按需摘要替换旧历史
         #    （默认 0.9：留出余量，避免顶满上限时才压缩、半路撞上游 400）
         #    compaction_auto=False（设置里关掉自动压缩）时整段跳过
+        compaction_stuck = not self.compaction_auto
         if self.compaction_auto and \
                 self.used_context_tokens() > self.context_limit_tokens * self.compaction_trigger:
-            ev = await compact_history(self, keep_recent=self.compaction_keep_recent)
+            masked, ev = await _shrink_context(keep_recent=self.compaction_keep_recent)
             if ev is not None:
                 yield ev
-        # 已尽力压缩仍超限（历史太短/摘要失败）：本轮不再逐迭代重试
-        compaction_stuck = not self.compaction_auto
+            elif masked == 0 and (
+                self.used_context_tokens() > self.context_limit_tokens * self.compaction_trigger
+            ):
+                compaction_stuck = True
 
         # max_iterations <= 0 = 不限制（默认）：一直迭代到模型自己收尾；
         # 配了正值时仍用 range，跑满后的 max_iterations 停止原因与提示不变
@@ -558,14 +651,15 @@ class Agent:
             # 每次模型调用前复查一次；帮不上忙时置位，避免白算 O(n) 估算。
             if iteration > 1 and not compaction_stuck \
                     and self.used_context_tokens() > self.context_limit_tokens * self.compaction_trigger:
-                ev = await compact_history(self, keep_recent=self.compaction_keep_recent)
+                masked, ev = await _shrink_context(keep_recent=self.compaction_keep_recent)
                 if ev is not None:
                     yield ev
-                else:
+                elif masked == 0 and (
+                    self.used_context_tokens() > self.context_limit_tokens * self.compaction_trigger
+                ):
                     compaction_stuck = True
 
-            # 1. 流式调用模型：瞬态错误（限流/超时/断流）自动重试，
-            #    但只要已经吐出过任何内容就不再重放（避免文本重复）
+            # 1. 流式调用模型：瞬态错误自动重试 + 上下文溢出自动压缩自愈 + 备用模型轮内兜底
             blocks: list[ContentBlock] = []
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
@@ -573,7 +667,10 @@ class Agent:
             # 本次模型调用的推理起止时刻（首个/最后一个 thinking 增量）
             think_t0: float | None = None
             think_t1: float | None = None
-            for attempt in range(1, MAX_STREAM_RETRIES + 2):
+            transient_attempts = 0
+            overflow_recovered = False
+            used_fallback = False
+            while True:
                 blocks, text_parts, reasoning_parts, reasoning_sig = [], [], [], ""
                 think_t0 = think_t1 = None
                 # 登记引用（不是拷贝）：流式期间 text_parts 里的增量即收尾
@@ -583,7 +680,7 @@ class Agent:
                     # 自动档：每次调用前按当前上下文实时估档（简单任务降、调试设计升），
                     # 其余档位不覆盖、沿用用户所选（见 core/effort.py）
                     async for pe in self.provider.stream(
-                        self.history, self.registry.schemas(),
+                        self.history, self._active_tool_schemas(),
                         effort=resolve_auto_effort(self.provider, self.history),
                     ):
                         if isinstance(pe, ProviderTextDelta):
@@ -603,6 +700,9 @@ class Agent:
                         elif isinstance(pe, ProviderToolUse):
                             blocks.append(ToolUseBlock(id=pe.id, name=pe.name, input=pe.input))
                         elif isinstance(pe, ProviderDone):
+                            self._turn_cache_calls += 1
+                            if pe.cached_tokens:
+                                self._turn_cache_hits += 1
                             if pe.input_tokens or pe.output_tokens:
                                 self.total_in_tokens += pe.input_tokens
                                 self.total_out_tokens += pe.output_tokens
@@ -621,58 +721,104 @@ class Agent:
                     break  # 本轮调用正常完成
                 except Exception as e:  # noqa: BLE001
                     got_content = bool(text_parts or reasoning_parts or blocks)
-                    if got_content or attempt > MAX_STREAM_RETRIES or not is_transient_error(e):
-                        finished_by_error = True
-                        # 故障中断：run_turn 的 finally 据此把兜底标注选成「未完成」
-                        self._turn_error_interrupted = True
-                        if is_context_overflow(e):
-                            yield ErrorEvent(
-                                message=(
-                                    f"{e}\n\n当前模型的上下文已满。可以在输入框执行 /compact "
-                                    "压缩历史，或在设置 · 模型服务里把该服务的「上下文上限」"
-                                    "调成模型真实的窗口大小。"
-                                ),
-                                category="context_overflow",
-                                diag_title="对话长度超过模型上下文窗口",
-                                diag_advice=(
-                                    "在输入框执行 /compact 压缩历史；或在 设置 · 模型服务 里"
-                                    "核对该服务的「上下文上限」是否与模型真实窗口一致。"
-                                ),
-                            )
-                        else:
-                            diag = diagnose_error(e)
-                            # 供应商健康上报：错误分类进运行中心的健康灯
-                            if self.on_provider_error is not None:
-                                try:
-                                    self.on_provider_error(
-                                        getattr(self.provider, "name", ""), diag)
-                                except Exception:  # noqa: BLE001 - 健康上报不拖垮主流程
-                                    pass
-                            # 「是否已重试」要明说：重试过的失败与第一次就失败，
-                            # 用户要判断的问题不同（偶发 vs 配置错）
-                            retry_line = (
-                                f"本轮已自动重试 {self._turn_model_retries} 次仍失败。\n"
-                                if self._turn_model_retries > 0 else ""
-                            )
-                            advice_block = (
-                                f"\n\n【诊断】{diag.title}\n{retry_line}{diag.advice}"
-                            )
-                            yield ErrorEvent(
-                                message=str(e) + advice_block,
-                                category=diag.category,
-                                diag_title=diag.title,
-                                diag_advice=diag.advice,
-                            )
-                        break
-                    delay = min(RETRY_BASE_DELAY_S * (2 ** (attempt - 1)), 10.0)
-                    self._turn_model_retries = attempt
-                    yield NoticeEvent(
-                        message=(
-                            f"模型调用失败（{str(e)[:160]}），"
-                            f"{delay:.0f} 秒后自动重试（第 {attempt}/{MAX_STREAM_RETRIES} 次）…"
+                    # 1a. 被动上下文溢出自愈：尚未吐出内容时，先折叠旧工具结果并紧急压缩一次再重试
+                    if not got_content and is_context_overflow(e) and not overflow_recovered:
+                        masked, comp_ev = await _shrink_context(
+                            keep_recent=min(4, self.compaction_keep_recent),
+                            force_compact=True,
                         )
-                    )
-                    await asyncio.sleep(delay)
+                        if masked > 0 or comp_ev is not None:
+                            overflow_recovered = True
+                            self._turn_overflow_recoveries += 1
+                            yield NoticeEvent(
+                                message="检测到上下文超出模型窗口，已自动压缩早期历史并重试本步…"
+                            )
+                            if comp_ev is not None:
+                                yield comp_ev
+                            continue
+                    # 1b. 瞬态错误有限退避重试（尚未吐出内容前才安全重放）
+                    if not got_content and not is_context_overflow(e) \
+                            and is_transient_error(e) and transient_attempts < MAX_STREAM_RETRIES:
+                        transient_attempts += 1
+                        delay = min(RETRY_BASE_DELAY_S * (2 ** (transient_attempts - 1)), 10.0)
+                        self._turn_model_retries += 1
+                        yield NoticeEvent(
+                            message=(
+                                f"模型调用失败（{str(e)[:160]}），"
+                                f"{delay:.0f} 秒后自动重试"
+                                f"（第 {transient_attempts}/{MAX_STREAM_RETRIES} 次）…"
+                            )
+                        )
+                        await asyncio.sleep(delay)
+                        continue
+                    # 1c. 轮内自动切备用模型：重试耗尽或非溢出错误且尚未吐出内容时无缝切过去续跑
+                    if not got_content and not is_context_overflow(e) \
+                            and not used_fallback and self.fallback_provider_factory is not None:
+                        diag = diagnose_error(e)
+                        if diag.category in (
+                            "rate_limit", "server", "network", "auth", "balance", "model_missing",
+                        ):
+                            fb = None
+                            try:
+                                fb = self.fallback_provider_factory()
+                            except Exception:  # noqa: BLE001
+                                fb = None
+                            if fb is not None and fb is not self.provider:
+                                self.provider = fb
+                                self.last_prompt_tokens = 0
+                                used_fallback = True
+                                transient_attempts = 0
+                                self._turn_fallback_switches += 1
+                                self.note_cache_invalidation("fallback_provider")
+                                yield NoticeEvent(
+                                    message=(
+                                        f"主模型暂不可用（{diag.title}），本轮已临时切换至备用模型 "
+                                        f"{getattr(fb, 'name', '')}/{getattr(fb, 'model', '')} 继续执行…"
+                                    )
+                                )
+                                continue
+                    finished_by_error = True
+                    # 故障中断：run_turn 的 finally 据此把兜底标注选成「未完成」
+                    self._turn_error_interrupted = True
+                    if is_context_overflow(e):
+                        yield ErrorEvent(
+                            message=(
+                                f"{e}\n\n当前模型的上下文已满。可以在输入框执行 /compact "
+                                "压缩历史，或在设置 · 模型服务里把该服务的「上下文上限」"
+                                "调成模型真实的窗口大小。"
+                            ),
+                            category="context_overflow",
+                            diag_title="对话长度超过模型上下文窗口",
+                            diag_advice=(
+                                "在输入框执行 /compact 压缩历史；或在 设置 · 模型服务 里"
+                                "核对该服务的「上下文上限」是否与模型真实窗口一致。"
+                            ),
+                        )
+                    else:
+                        diag = diagnose_error(e)
+                        # 供应商健康上报：错误分类进运行中心的健康灯
+                        if self.on_provider_error is not None:
+                            try:
+                                self.on_provider_error(
+                                    getattr(self.provider, "name", ""), diag)
+                            except Exception:  # noqa: BLE001 - 健康上报不拖垮主流程
+                                pass
+                        # 「是否已重试」要明说：重试过的失败与第一次就失败，
+                        # 用户要判断的问题不同（偶发 vs 配置错）
+                        retry_line = (
+                            f"本轮已自动重试 {self._turn_model_retries} 次仍失败。\n"
+                            if self._turn_model_retries > 0 else ""
+                        )
+                        advice_block = (
+                            f"\n\n【诊断】{diag.title}\n{retry_line}{diag.advice}"
+                        )
+                        yield ErrorEvent(
+                            message=str(e) + advice_block,
+                            category=diag.category,
+                            diag_title=diag.title,
+                            diag_advice=diag.advice,
+                        )
+                    break
 
             if finished_by_error:
                 break
@@ -735,7 +881,7 @@ class Agent:
             last_tool_result: Message | None = None
             while i < len(tool_uses):
                 tu = tool_uses[i]
-                tool = self.registry.get(tu.name)
+                tool = self._resolve_tool(tu.name)
                 if tool is None:
                     self.history.append(
                         Message.tool_result(tu.id, "unknown tool: " + tu.name, is_error=True)
@@ -1005,7 +1151,7 @@ class Agent:
                     j = i + 1
                     while j < len(tool_uses):
                         tu2 = tool_uses[j]
-                        t2 = self.registry.get(tu2.name)
+                        t2 = self._resolve_tool(tu2.name)
                         if t2 is None or t2.safety != Safety.READONLY:
                             break
                         # 批内成员也要过门预检：名义 READONLY 但落点在引擎主目录
@@ -1032,53 +1178,75 @@ class Agent:
                         batch.append((tu2, t2, {}))
                         j += 1
                     if len(batch) > 1:
-                        # 先按序发 started 事件，再并发执行
+                        # 先按序发 started，随后并发执行并在任意一项完成时立即 yield ToolCallFinished，
+                        # 最后严格按批内原序写入 history / loop_guard / post 钩子保证协议与回放确定性。
                         for b_tu, _b_tool, _ in batch:
                             yield ToolCallStarted(
                                 tool_call_id=b_tu.id, name=b_tu.name, input=b_tu.input
                             )
-                        results = await asyncio.gather(*(
-                            self._exec_tool(b_tu, b_tool, ctx) for b_tu, b_tool, _ in batch
-                        ))
-                        for (b_tu, b_tool, _), (result, is_error, duration_ms, diff, b_images) in zip(
-                            batch, results, strict=True
-                        ):
+                        results_by_idx: list[tuple[str, bool, int, str, list[ImageBlock]] | None] = [
+                            None
+                        ] * len(batch)
+                        task_to_idx = {
+                            asyncio.create_task(self._exec_tool(b_tu, b_tool, ctx)): idx
+                            for idx, (b_tu, b_tool, _) in enumerate(batch)
+                        }
+                        try:
+                            pending_tasks = set(task_to_idx)
+                            while pending_tasks:
+                                done_tasks, pending_tasks = await asyncio.wait(
+                                    pending_tasks, return_when=asyncio.FIRST_COMPLETED,
+                                )
+                                for dt in done_tasks:
+                                    idx = task_to_idx[dt]
+                                    b_tu = batch[idx][0]
+                                    res_tuple = dt.result()
+                                    results_by_idx[idx] = res_tuple
+                                    r_txt, r_err, r_ms, r_diff, r_imgs = res_tuple
+                                    b_attached: list[ImageBlock] = r_imgs if not r_err else []
+                                    yield ToolCallFinished(
+                                        tool_call_id=b_tu.id,
+                                        name=b_tu.name,
+                                        preview=truncate_output(r_txt, MAX_TOOL_PREVIEW),
+                                        diff="" if r_err else r_diff,
+                                        images=[b.model_dump() for b in b_attached],
+                                        is_error=r_err,
+                                        duration_ms=r_ms,
+                                    )
+                        finally:
+                            for dt in task_to_idx:
+                                if not dt.done():
+                                    dt.cancel()
+
+                        for idx, (b_tu, b_tool, _) in enumerate(batch):
+                            result, is_error, duration_ms, diff, b_images = results_by_idx[idx]
                             self._turn_tools_used += 1
                             self._turn_tools_total_ms += duration_ms
                             loop_note = self.loop_guard.after(
-                                b_tu.name, b_tu.input, result, is_error
+                                b_tu.name, b_tu.input, result, is_error, readonly=True,
                             )
                             if loop_note:
                                 result = result + "\n\n" + loop_note
+                            storable, spilled = spill_tool_output(
+                                result, working_dir=self.working_dir, call_id=b_tu.id,
+                            )
+                            if spilled:
+                                self._turn_tool_spills += 1
+                            self._turn_trace_steps.append({
+                                "iter": iterations, "tool": b_tu.name,
+                                "ok": not is_error, "ms": duration_ms, "spilled": spilled,
+                            })
                             self.history.append(
-                                Message.tool_result(
-                                    b_tu.id, truncate_output(result), is_error=is_error
-                                )
+                                Message.tool_result(b_tu.id, storable, is_error=is_error)
                             )
                             last_tool_result = self.history[-1]
-                            # 图片按调用取回（_exec_tool 返回本次执行新增的）：
-                            # 并发批共用同一个 ctx，整桶收割会把第二张截图
-                            # 错配到第一个工具名下。user 消息本身延后到整批
-                            # tool_result 落齐后追加（见 while 循环前的注释）
                             attached: list[ImageBlock] = b_images if not is_error else []
                             if attached:
                                 deferred_screenshots.append(attached)
-                            diff = diff if not is_error else ""
-                            yield ToolCallFinished(
-                                tool_call_id=b_tu.id,
-                                name=b_tu.name,
-                                preview=truncate_output(result, MAX_TOOL_PREVIEW),
-                                diff=diff,
-                                images=[b.model_dump() for b in attached],
-                                is_error=is_error,
-                                duration_ms=duration_ms,
-                            )
                             if not is_error and b_tu.name == "todo_write" and hasattr(b_tool, "items"):
                                 yield TodoUpdated(items=list(b_tool.items))
                             if not is_error and b_tu.name == "schedule_write":
                                 yield ScheduleUpdated()
-                            # 3d2. Mod 工具调用后（并发批收割点）：只观察，不能改
-                            # 结果与历史（落笔在上面已完成）
                             if self.mods is not None and self.mods_claude is None:
                                 post_verdict = await self.mods.on_tool_post(
                                     b_tu.name, b_tu.input,
@@ -1101,7 +1269,10 @@ class Agent:
                 result, is_error, duration_ms, diff, images = await self._exec_tool(tu, tool, ctx)
                 self._turn_tools_used += 1
                 self._turn_tools_total_ms += duration_ms
-                loop_note = self.loop_guard.after(tu.name, tu.input, result, is_error)
+                loop_note = self.loop_guard.after(
+                    tu.name, tu.input, result, is_error,
+                    readonly=(tool.safety == Safety.READONLY),
+                )
                 if loop_note:
                     result = result + "\n\n" + loop_note
 
@@ -1131,8 +1302,17 @@ class Agent:
                     for ev in _take_mod_ui(post_verdict.get("ui") or []):
                         yield ev
 
+                storable, spilled = spill_tool_output(
+                    result, working_dir=self.working_dir, call_id=tu.id,
+                )
+                if spilled:
+                    self._turn_tool_spills += 1
+                self._turn_trace_steps.append({
+                    "iter": iterations, "tool": tu.name,
+                    "ok": not is_error, "ms": duration_ms, "spilled": spilled,
+                })
                 self.history.append(
-                    Message.tool_result(tu.id, truncate_output(result), is_error=is_error)
+                    Message.tool_result(tu.id, storable, is_error=is_error)
                 )
                 last_tool_result = self.history[-1]
                 # 工具产生的图片（screenshot）：按调用取回（_exec_tool 返回本次
@@ -1314,8 +1494,22 @@ class Agent:
         try:
             try:
                 args = tool.args_model.model_validate(tu.input)
-                result = await tool.run(args, call_ctx)
+                if self.tool_timeout_s > 0:
+                    explicit_t = float(getattr(args, "timeout", 0) or 0)
+                    mcp_t = float(getattr(tool, "_call_timeout", 0) or 0)
+                    bounds = [self.tool_timeout_s]
+                    if explicit_t > 0:
+                        bounds.append(explicit_t + 10.0)
+                    if mcp_t > 0:
+                        bounds.append(mcp_t + 10.0)
+                    eff_timeout = max(bounds)
+                    result = await asyncio.wait_for(tool.run(args, call_ctx), timeout=eff_timeout)
+                else:
+                    result = await tool.run(args, call_ctx)
                 is_error = False
+            except TimeoutError:
+                result = f"tool timed out after {eff_timeout:.0f}s: {tu.name}"
+                is_error = True
             except ToolError as e:
                 result = str(e)
                 is_error = True

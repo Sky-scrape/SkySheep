@@ -124,6 +124,7 @@ function paletteBaseItems() {
   [
     ["todo", "任务", "todo 子代理 步骤 事项"],
     ["agenda", "日程", "agenda 提醒 日历"],
+    ["teamroom", "协作", "collab teamroom 圆桌 团队 对抗 模板 频道 工单板"],
     ["auto", "自动化", "cron 定时 编排 无人值守"],
     ["memory", "项目记忆 · 约定", "agents.md 约定 项目记忆"],
     ["map", "项目记忆 · 演化地图", "记忆地图 memmap 图谱 时间线 演化"],
@@ -139,6 +140,55 @@ function paletteBaseItems() {
     kwd: "relay 主屏 副屏 交棒 工作台",
     run: () => openRelayWorkbench(), // 自带回对话与右面板处理（openRelayWorkbench）
   });
+
+  // —— 工作区布局预设（一键切常用工作台形态，零顶栏负担） ——
+  items.push({
+    label: "布局：专注对话", tag: "布局", group: "命令", primary: true,
+    kwd: "layout focus 专注 纯对话 收起 面板 终端",
+    run: () => {
+      backToChatFirst();
+      if (!rightCollapsed) {
+        rightCollapsed = true;
+        renderRightPanel();
+        saveUiPrefs({ right_collapsed: 1 });
+      }
+      if (typeof toggleTermDock === "function") toggleTermDock(false);
+    },
+  });
+  items.push({
+    label: "布局：代码工作台", tag: "布局", group: "命令", primary: true,
+    kwd: "layout code dev 开发 文件 终端 工作台",
+    run: () => {
+      backToChatFirst();
+      openRightTab("files");
+      if (typeof toggleTermDock === "function") toggleTermDock(true);
+    },
+  });
+  items.push({
+    label: "布局：协作指挥室", tag: "布局", group: "命令", primary: true,
+    kwd: "layout collab team 协作 指挥 团队 工单",
+    run: () => {
+      backToChatFirst();
+      openRightTab("teamroom");
+      if (typeof toggleTermDock === "function") toggleTermDock(false);
+    },
+  });
+
+  // —— 权限档位快切（与输入区权限菜单共用 applyAcceptMode） ——
+  if (typeof applyAcceptMode === "function") {
+    [
+      ["confirm", "权限：安全执行", "每次写入与命令逐次确认"],
+      ["accept_edits", "权限：自动编辑", "工作目录内写入放行"],
+      ["full_access", "权限：完全访问", "写入与命令均不确认"],
+    ].forEach(([mode, label, kwd]) => {
+      items.push({
+        label, tag: "权限", group: "命令", primary: false,
+        hint: acceptMode === mode ? "当前" : "",
+        kwd: "permission accept 安全 自动编辑 完全访问 " + kwd,
+        run: () => { backToChatFirst(); applyAcceptMode(mode); },
+      });
+    });
+  }
 
   // —— 导出诊断包（与 设置  关于「导出诊断包」按钮同一个 WS 方法） ——
   items.push({

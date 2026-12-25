@@ -433,12 +433,15 @@ function trRenderEmpty(root, opts) {
   const foot = tcEl("div", "tr-dash-foot");
   const manage = tcEl("button", "rp-mini", "管理模板");
   manage.onclick = () => { if (typeof openSettings === "function") openSettings("collab"); };
+  const toRelay = tcEl("button", "rp-mini", "去接力");
+  toRelay.title = "双会话上下文隔离、主副屏轮流交棒，与协作并行";
+  toRelay.onclick = () => { if (typeof openRelayWorkbench === "function") openRelayWorkbench(); };
   const back = tcEl("button", "rp-mini", "回到对话");
   back.onclick = () => {
     const sw = document.getElementById("coop-switch");
     if (sw) sw.focus();
   };
-  foot.append(manage, back);
+  foot.append(manage, toRelay, back);
   root.appendChild(foot);
 }
 

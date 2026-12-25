@@ -2007,3 +2007,46 @@ def test_terminal_font_size_default_and_null(home):
     assert frame["result"]["prefs"] == {"term_font_size": 14}
     frame = call_ui(home, "ui.save", {"prefs": {"term_font_size": None}})
     assert frame["result"]["prefs"] == {}, "null 恢复默认（删键）"
+
+
+def test_sidebar_grouped_startup_and_view_race_guards(home):
+    """分组模式启动恢复与视图切换护栏：
+    1. app.js 必须等 DOMContentLoaded（所有同步 app-*.js 加载完成）后再 connect/boot/initUiPrefs，
+       避免 ui.get 在 app-usage.js 尚未执行时回包，触发 ReferenceError 中断 initUiPrefs，
+       导致 applySidebarView 没跑、分组模式下仍露出「项目」区与经典图标；
+    2. refreshSessions / refreshSessionsGrouped 的 await 返回后必须核对 sidebarView 与序列号，
+       防止切视图后在途慢请求把另一种视图的条目盖到列表里；
+    3. 会话选中高亮走 ::before 直竖条而非内阴影，组头选中态去掉硬描边与硬投影。
+    """
+    from skysheep.server.app import STATIC_DIR
+
+    appjs = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+    sidebar = (STATIC_DIR / "app-sidebar.js").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "app.css").read_text(encoding="utf-8")
+
+    # 1. DOMContentLoaded 闸门
+    assert "function startApp()" in appjs
+    start_body = appjs[appjs.index("function startApp()"):]
+    start_body = start_body[:start_body.index("\n}\n")]
+    for call in ("connect();", "boot();", "initUiPrefs();"):
+        assert call in start_body
+    assert 'document.addEventListener("DOMContentLoaded", startApp' in appjs
+
+    # 2. 经典 / 分组异步切换防串台
+    assert "let classicSeq = 0;" in sidebar
+    grouped = sidebar[sidebar.index("async function refreshSessionsGrouped("):]
+    grouped = grouped[:grouped.index("function renderProjectGroup(")]
+    assert 'sidebarView !== "grouped" || sessionSearchActive' in grouped
+    classic = sidebar[sidebar.index("async function refreshSessions("):]
+    classic = classic[:classic.index("function renderPlainList(")]
+    assert 'sidebarView !== "classic" || sessionSearchActive' in classic
+    vt_click = sidebar[sidebar.index('getElementById("view-toggle").onclick'):]
+    vt_click = vt_click[:vt_click.index("\n};")]
+    assert "classicSeq++" in vt_click and "groupSeq++" in vt_click
+
+    # 3. 侧栏行选中态与组头样式
+    assert "#session-list li.sess-active::before {" in css
+    assert "#project-list li.active, #session-list li.active" not in css
+    pg_active = css[css.index("#session-list li.pgroup-head.active {"):]
+    pg_active = pg_active[:pg_active.index("}")]
+    assert "border-color: transparent" in pg_active and "box-shadow: none" in pg_active

@@ -12,6 +12,7 @@ backend_parts/trust.py（TrustMixin，同域 D6）——分发表 _dispatch_pref
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import sys
 from pathlib import Path
@@ -203,14 +204,39 @@ class PreferencesMixin:
                 break
         return cleaned
 
-    def _read_ui_prefs(self) -> dict:
+    def _load_ui_prefs_cached(self) -> tuple[Path, dict | None, dict]:
+        """按 (path, mtime_ns, size) 缓存 ui.json 的原始字典与清洗后字典。
+
+        仅在文件不存在、损坏或元信息变化时才同步 read_text + json.loads；
+        调用方必须复制后再修改返回值，避免污染缓存。
+        """
         p = self._ui_prefs_path()
+        try:
+            st = p.stat()
+        except OSError:
+            self._ui_prefs_cache = None
+            return p, None, {}
+        key = (str(p), st.st_mtime_ns, st.st_size)
+        cached = getattr(self, "_ui_prefs_cache", None)
+        if cached is not None and cached[0] == key:
+            return p, cached[1], cached[2]
         try:
             data = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            return {}
+            self._ui_prefs_cache = None
+            return p, None, {}
         if not isinstance(data, dict):
-            return {}
+            self._ui_prefs_cache = None
+            return p, None, {}
+        cleaned = self._clean_ui_prefs_dict(data)
+        self._ui_prefs_cache = (key, data, cleaned)
+        return p, data, cleaned
+
+    def _read_ui_prefs(self) -> dict:
+        _, _, cleaned = self._load_ui_prefs_cached()
+        return copy.deepcopy(cleaned)
+
+    def _clean_ui_prefs_dict(self, data: dict) -> dict:
         prefs = {
             k: int(data[k])
             for k in self.UI_PREFS_LIMITS
@@ -433,7 +459,8 @@ class PreferencesMixin:
         后端自己也走这里写偏好（如 _bind_project 落 active_project），因此
         不在这里过滤键——过滤只发生在 save_ui_prefs 入口与读取面（_frontend_prefs）。
         """
-        current = self._read_ui_prefs()
+        path, raw, cached_cleaned = self._load_ui_prefs_cached()
+        current = copy.deepcopy(cached_cleaned)
         for key, val in (prefs or {}).items():
             known = ("right_tabs", "right_active", "aux_titles", "project_order", "quick_pos",
                      "session_order", "tab_order", "session_tabs", "session_active",
@@ -648,11 +675,13 @@ class PreferencesMixin:
         # 偏好保存是高频路径（拖拽/切签/通知日志、启动落 active_project 都会走
         # 这里），同值重写只会搅动 mtime，让「这个文件最近被谁动过」类排查失真。
         # 损坏/读不到按「有变化」处理，照常原子写覆盖
-        path = self._ui_prefs_path()
-        try:
-            unchanged = json.loads(path.read_text(encoding="utf-8")) == current
-        except (OSError, ValueError):
-            unchanged = False
+        unchanged = raw is not None and raw == current
         if not unchanged:
             write_text_atomic(path, json.dumps(current, ensure_ascii=False))
+            try:
+                st = path.stat()
+                snap = copy.deepcopy(current)
+                self._ui_prefs_cache = ((str(path), st.st_mtime_ns, st.st_size), snap, snap)
+            except OSError:
+                self._ui_prefs_cache = None
         return {"prefs": self._frontend_prefs(current)}

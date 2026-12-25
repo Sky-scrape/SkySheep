@@ -2237,8 +2237,12 @@ class TeamOrchestrator:
         exec_b = [t for t in item_b[1] if t.type == "exec"]
         if not exec_a or not exec_b:
             return False  # 至少一方是纯文本顾问型，无写文件风险
-        if git_isolated:
-            return False  # 各跑各的 git worktree 分支，写隔离
+        if (
+            git_isolated
+            and item_a[0].name in self._member_worktrees
+            and item_b[0].name in self._member_worktrees
+        ):
+            return False  # 双方均已实际进入各自 git worktree 分支，写隔离
         scopes_a = [p for t in exec_a for p in t.scope_paths]
         scopes_b = [p for t in exec_b for p in t.scope_paths]
         return _scope_paths_overlap(scopes_a, scopes_b)
@@ -2258,6 +2262,15 @@ class TeamOrchestrator:
             self._isolate_exec and self._working_dir is not None
             and is_git_repo(Path(self._working_dir))
         )
+        if git_isolated:
+            # 先为本轮待唤醒的执行型队员实际确认/建 worktree；若某队员建失败
+            # 退回共享工作区，其名字不在 self._member_worktrees 中，冲突检查会
+            # 自动回退到 scope_paths 重叠判定，避免共享工作区并行写冲突。
+            for spec, mine in actionable:
+                if any(t.type == "exec" for t in mine):
+                    rt = self._runtimes.get(spec.name)
+                    if rt is not None:
+                        self._member_worktree(rt)
         waves: list[list[tuple[TeamMemberSpec, list[TeamTask]]]] = []
         for item in actionable:
             placed = False

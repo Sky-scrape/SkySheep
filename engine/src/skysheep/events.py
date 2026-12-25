@@ -156,6 +156,8 @@ class CompactionEvent(Event):
     before_messages: int = 0
     after_messages: int = 0
     summary_chars: int = 0
+    covered_through_seq: int = 0
+    summary: str = ""
 
 
 class ErrorEvent(Event):

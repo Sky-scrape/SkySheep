@@ -37,6 +37,7 @@ function newTabObj(sid, title) {
     lastAssistantText: "", usage: null, needsPerm: false, permData: null,
     needHistory: false, eta: null, etaEl: null,
     thinkMs: 0, thinkT0: 0,
+    usageIn: 0, usageOut: 0, _queuedTurns: [], _lastTurnRequest: null, _compactions: [],
   };
 }
 function tabFor(sid) { return sid ? chatTabs.find((t) => t.sid === sid) || null : null; }
@@ -104,7 +105,7 @@ function followLogBottom(el) {
 document.getElementById("jump-bottom").onclick = () => followLogBottom(curLogEl());
 function withTab(tab, fn) { routeTab = tab; try { fn(); } finally { routeTab = null; } }
 
-function renderTabs() {
+function renderTabs(opts) {
   const bar = document.getElementById("chat-tabs");
   // 常驻：单会话也显示（浏览器式页签，右侧带 ＋ 新建），不再「一个标签就藏起整条栏」
   bar.setAttribute("role", "tablist");
@@ -231,7 +232,16 @@ function renderTabs() {
   const sig = tabSids.join(",") + "|" + (activeSid || "");
   if (sig !== lastKey) {
     persistSessionTabs._last = sig;
-    saveUiPrefs({ session_tabs: tabSids, session_active: activeSid || "" });
+    const prevTabs = lastKey.split("|")[0];
+    if (opts && opts.skipActivePref && activeSid) {
+      // activateTab 紧接着会调 session.activate / session.resume（后端同步落盘 session_active）：
+      // 标签集合未变时跳过冗余 ui.save，避免同一次切标签双写 ui.json
+      if (tabSids.join(",") !== prevTabs) {
+        saveUiPrefs({ session_tabs: tabSids });
+      }
+    } else {
+      saveUiPrefs({ session_tabs: tabSids, session_active: activeSid || "" });
+    }
   }
 }
 
@@ -397,7 +407,7 @@ async function activateTab(tab) {
   if (activeTab && activeTab !== tab) saveComposerState(activeTab.sid);
   activeTab = tab;
   attachTabLog(tab);
-  renderTabs();
+  renderTabs({ skipActivePref: !!tab.sid });
   hidePermission();
   currentSessionId = tab.sid;
   // 接力工作台顶部的会话名跟着活动会话走（右侧面板开着时切标签也要更新）
@@ -419,6 +429,8 @@ async function activateTab(tab) {
   }
   if (tab.usage) setContextUsage(tab.usage.tokens, tab.usage.limit, tab);
   else setContextUsage(0, 0, tab); // 该标签还没发过消息：清掉读数并隐藏环，避免残留上一标签的数值
+  if (typeof renderUsage === "function") renderUsage(tab);
+  if (typeof renderQueueDock === "function") renderQueueDock(tab);
   // 路由指针跟着活动标签走：下面的权限卡恢复要靠 showPermission 里的
   // routeTab 分支判断，残留的上一个事件路由（常指向别的后台标签）会把
   // 恢复误判成「后台会话的确认请求」，卡片弹不出来。后续事件到达时会照常覆盖。
@@ -436,7 +448,9 @@ async function activateTab(tab) {
   refreshAcceptChip(); // 盾牌显示活动会话自己的档位（每会话独立）
   petPrevRunning = !!tab.running;
   petRefresh();
-  refreshSessions();
+  if (typeof updateSidebarActiveHighlight !== "function" || !updateSidebarActiveHighlight(tab.sid)) {
+    refreshSessions();
+  }
 }
 
 function openTabForSession(sid, title, opts = {}) {
@@ -471,7 +485,7 @@ function openTabForSession(sid, title, opts = {}) {
     t.needHistory = !opts.withMessages;
   }
   if (opts.withMessages) {
-    renderHistory(t, opts.withMessages, opts.messagesOffset);
+    renderHistory(t, opts.withMessages, opts.messagesOffset, opts.compactions);
   }
   if (!opts.background) {
     // 接管来的标签常常就是当前激活那张，而 activateTab 对「已经是当前标签」
@@ -506,13 +520,13 @@ async function loadTabHistory(tab) {
     // 请求期间这一栏已经追加了实时内容（用户赶在历史回来前就发了消息）：
     // 重画历史会把刚发出的消息和流式输出一起清掉——保留现状，历史下次打开再补
     if (tab.running || (tab.logEl && tab.logEl.childElementCount > before)) return;
-    renderHistory(tab, info.messages || [], info.messages_offset);
+    renderHistory(tab, info.messages || [], info.messages_offset, info.compactions);
   } catch (e) { addNotice("加载会话内容失败: " + e.message); }
 }
 
 // ---------- 流式增量渲染（第二板，拆自 app.js 流式区段；分区详注随板保留） ----------
 
-function addUser(text, images, refs) {
+function addUser(text, images, refs, opts) {
   const d = document.createElement("div");
   d.className = "msg user";
   // 工具截图回填的伪 user 消息（agent 为让模型看截图而补的说明）不是用户发言：
@@ -523,6 +537,12 @@ function addUser(text, images, refs) {
   // 蓝色气泡画在内层 .user-bubble 上：操作按钮行要常驻占位在气泡下方（外层不再有底色）
   const bubble = document.createElement("div");
   bubble.className = "user-bubble";
+  if (opts && opts.steered) {
+    const tag = document.createElement("div");
+    tag.className = "steer-tag";
+    tag.textContent = "🎯 已引导注入当前轮";
+    bubble.appendChild(tag);
+  }
   if (text) {
     // 行首的「> 」引用块（选中回答片段引用进来）渲染成样式化引用段，其余照旧纯文本
     const lines = String(text).split("\n");
@@ -540,6 +560,11 @@ function addUser(text, images, refs) {
         body.textContent = rest;
         bubble.appendChild(body);
       }
+    } else if (opts && opts.steered) {
+      const body = document.createElement("div");
+      body.className = "user-text";
+      body.textContent = text;
+      bubble.appendChild(body);
     } else {
       bubble.textContent = text;
     }
@@ -618,24 +643,29 @@ function streamSealCut(text, from) {
     if (idx < from) return from;
     const cut = idx + 2;
     const chunk = text.slice(from, cut);
-    if ((chunk.match(/^[ \t]*```/gm) || []).length % 2 === 0) return cut;
-    // 切点落在未闭合围栏里：回退到围栏开启行之前的空行再试
-    const open = chunk.lastIndexOf("```");
-    if (open < 0) return from;
-    end = from + open;
+    if ((chunk.match(/^[ \t]*```/gm) || []).length % 2 !== 0) {
+      const open = chunk.lastIndexOf("```");
+      if (open < 0) return from;
+      end = from + open;
+      continue;
+    }
+    if ((chunk.match(/^[ \t]*\$\$/gm) || []).length % 2 !== 0) {
+      const openMath = chunk.lastIndexOf("$$");
+      if (openMath < 0) return from;
+      end = from + openMath;
+      continue;
+    }
+    return cut;
   }
 }
 // 流式字符渐显：只给「本次新进入渲染结果」的字符包 span，旧字符保持纯文本。
 // 依赖 st.tailRenderedLen（渲染后的字符数）而不是原文长度——markdown 会吃掉
-// 标记符号，用原文偏移会错位。单次最多动画 600 字符，避免大段 delta 一次性
-// 造几千个 span。错峰只占 3ms/字、封顶 30ms：整段淡入（30ms + .stream-ch 的
-// var(--dur-fast)，140ms）必须在下一次重画（间隔见 appendStream，180ms）之前
-// 播完——尾块每次重画都是重建 DOM，没播完的 span 会被直接拆掉，看起来就是
-// 一截一截地跳出来。
+// 标记符号，用原文偏移会错位。单帧最多动画 80 字符（纯 opacity，无 blur），
+// 避免大段 delta 一次性制造大量 span。
 function animateStreamChars(root, from) {
   const total = root.textContent.length;
   if (!Number.isFinite(from) || total <= from) return;
-  const startAt = Math.max(from, total - 600);
+  const startAt = Math.max(from, total - 80);
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(n) {
       if (!n.nodeValue) return NodeFilter.FILTER_REJECT;
@@ -662,7 +692,7 @@ function animateStreamChars(root, from) {
         const span = document.createElement("span");
         span.className = "stream-ch";
         span.textContent = ch;
-        span.style.animationDelay = Math.min(g - startAt, 10) * 3 + "ms";
+        span.style.animationDelay = Math.min(g - startAt, 8) * 3 + "ms";
         frag.appendChild(span);
         wrapped = true;
       } else {
@@ -702,21 +732,26 @@ function appendStream(txt) {
   // 思考行默认就是收起的（点开看全文），正文开始不需要再折它
   if (!t.streamingEl) beginAssistant();
   t.streamingText += txt;
-  // 节流渲染：delta 频率远高于人眼需要；定稿前缀不再逐 tick 重跑 markdown
-  // （增量方案见上方说明），流结束由 finishAssistant 全量渲染兜底。
-  // 间隔取 180ms（≥ 字符淡入 var(--dur-fast) 140ms + 错峰 30ms）：上一批
-  // .stream-ch 一定播完，下一批重画才不会把它们拦腰拆掉。调 --dur-fast 时要
-  // 同步这里（CSS 里这两处是一对，见 app.css 的 .stream-ch 段）
+  // 按帧合并渲染：requestAnimationFrame 把同帧内多个 delta 聚成一次尾块重画
+  // （去掉旧 180ms 定时上限与逐字 blur 耦合），流结束由 finishAssistant 收尾兜底。
   if (!t._streamRenderTimer) {
-    t._streamRenderTimer = setTimeout(() => {
+    const flush = () => {
       t._streamRenderTimer = null;
+      t._streamRenderIsRaf = false;
       if (!t.streamingEl) return;
       if (!t._streamBody) t._streamBody = initStreamBody(t.streamingEl.firstElementChild, true);
       const text = t.streamingText;
       t._streamBody.sealed = renderStreamPart(
         t._streamBody, text, t._streamBody.sealed, streamSealCut(text, t._streamBody.sealed));
       scrollLog();
-    }, 180);
+    };
+    if (typeof requestAnimationFrame === "function") {
+      t._streamRenderIsRaf = true;
+      t._streamRenderTimer = requestAnimationFrame(flush);
+    } else {
+      t._streamRenderIsRaf = false;
+      t._streamRenderTimer = setTimeout(flush, 16);
+    }
   }
 }
 
@@ -728,12 +763,32 @@ function finishAssistant(rtMeta, seq, sources, tab) {
   finishThinking(t);
   t.thinkEl = null;
   t.thinkText = "";
-  if (t._streamRenderTimer) { clearTimeout(t._streamRenderTimer); t._streamRenderTimer = null; }
-  // 定稿按整文精确重画一次（覆盖增量渲染的临时结构）；streaming 类先摘掉，
-  // 光标随类消失——不占行高，气泡高度不会在定稿瞬间矮一行
+  if (t._streamRenderTimer) {
+    if (t._streamRenderIsRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(t._streamRenderTimer);
+    else clearTimeout(t._streamRenderTimer);
+    t._streamRenderTimer = null;
+    t._streamRenderIsRaf = false;
+  }
+  // 定稿时优先复用已完全定稿的增量 DOM（仅在确认尾块为空、无残留动画 span、
+  // 未触及纯文本上限且无跨块围栏/公式风险时跳过整文重写）；否则整文精确重画。
+  // streaming 类先摘掉，光标随类消失——不占行高，气泡高度不会在定稿瞬间矮一行。
   const mdEl = t.streamingEl.firstElementChild;
   mdEl.classList.remove("streaming");
-  mdEl.innerHTML = renderMarkdown(t.streamingText);
+  const st = t._streamBody;
+  const fullText = t.streamingText;
+  const plainLimit = typeof MD_PLAIN_LIMIT === "number" ? MD_PLAIN_LIMIT : 128 * 1024;
+  if (st && st.tail && st.tail.parentNode === mdEl
+      && st.sealed === fullText.length
+      && !st.tail.hasChildNodes()
+      && !mdEl.querySelector(".stream-ch")
+      && fullText.length <= plainLimit
+      && !fullText.includes("\\[")
+      && !fullText.includes("```")
+      && !fullText.includes("$$")) {
+    st.tail.remove();
+  } else {
+    mdEl.innerHTML = renderMarkdown(fullText);
+  }
   t._streamBody = null;
   addSourceChips(t.streamingEl, sources);
   if (rtMeta) {
@@ -803,7 +858,12 @@ function finishStoppedTurn(t) {
   if (!t) return;
   t._stopRequested = false;
   if (!t.streamingEl) return; // 这一轮已正常定稿（或还没产出正文气泡）
-  if (t._streamRenderTimer) { clearTimeout(t._streamRenderTimer); t._streamRenderTimer = null; }
+  if (t._streamRenderTimer) {
+    if (t._streamRenderIsRaf && typeof cancelAnimationFrame === "function") cancelAnimationFrame(t._streamRenderTimer);
+    else clearTimeout(t._streamRenderTimer);
+    t._streamRenderTimer = null;
+    t._streamRenderIsRaf = false;
+  }
   // 一个字都还没产出就停了：空气泡没有信息量，直接摘掉（思考行已定格）
   if (!t.streamingText.trim()) {
     finishThinking(t);

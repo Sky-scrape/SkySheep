@@ -96,10 +96,9 @@
              折叠栏 .rail-btn 图标条必须保持同一顺序（两处一起改） -->
         <button class="nav-item" data-act="todo" title="任务：Agent 拆解的执行步骤、派出的子代理与本项目事项都在这里">任务</button>
         <button class="nav-item" data-act="agenda" title="到点在应用内提醒，跨会话保留">日程</button>
-        <button class="nav-item" data-act="relay" title="接力：主屏与副屏交替处理任务，每轮可指定执行屏幕；与输入框的圆桌、团队、对抗分开">接力</button>
-        <!-- 协作入口（团队模式设计 §15.3.5，常驻团队 T3.2 落地后增设）：开协作页签；
-             角标计活动团队数（常驻登记 + 当前会话进行中的团队，app-teamroom.js 维护） -->
-        <button class="nav-item" data-act="teamroom" id="nav-team" title="协作：频道、工单板与成员分区；角标是进行中的团队数">协作<span id="nav-team-badge" class="nav-badge hidden"></span></button>
+        <!-- 协作与接力并行成组：协作（圆桌/团队/对抗，单会话多角色）在上，接力（双会话主副屏交替）紧随其后 -->
+        <button class="nav-item" data-act="teamroom" id="nav-team" title="协作：频道、工单板与成员分区（圆桌 / 团队 / 对抗）；角标是进行中的团队数">协作<span id="nav-team-badge" class="nav-badge hidden"></span></button>
+        <button class="nav-item" data-act="relay" title="接力：主屏与副屏双会话交替推进任务，隔离上下文防污染；与协作并行">接力</button>
         <button class="nav-item" data-act="auto" title="自动化：定时（到点自己干活）与编排（按依赖顺序自动跑），无人值守">自动化</button>
         <button class="nav-item" data-act="memory" title="项目记忆：AGENTS.md 项目约定（每轮生效）与项目演化记忆地图（时间线 / 图谱）">项目记忆</button>
         <button class="nav-item" data-act="ext" title="技能包与 MCP 服务管理">MCP / Skills</button>
@@ -212,13 +211,13 @@
     <button class="rail-btn" data-rail-act="agenda" title="日程：到点在应用内提醒，跨会话保留" aria-label="日程">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="5.5" width="16" height="15.5" rx="2"/><path d="M8 3v4M16 3v4M4 10.5h16"/></svg>
     </button>
-    <button class="rail-btn" data-rail-act="relay" title="接力：主屏与副屏交替处理任务，每轮可指定执行屏幕" aria-label="接力">
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h5l2-4 3 8 2-4h6"/><circle cx="3.5" cy="12" r="1.2"/><circle cx="20.5" cy="12" r="1.2"/></svg>
-    </button>
-    <!-- 协作入口：与展开态 .side-menu 的「协作」同一顺序（§15.3.5）；图标与协作页签同款 -->
-    <button class="rail-btn" data-rail-act="teamroom" id="rail-team" title="协作：频道、工单板与成员分区；角标是进行中的团队数" aria-label="协作">
+    <!-- 协作与接力并行成组：与展开态 .side-menu 保持同一顺序 -->
+    <button class="rail-btn" data-rail-act="teamroom" id="rail-team" title="协作：频道、工单板与成员分区（圆桌 / 团队 / 对抗）；角标是进行中的团队数" aria-label="协作">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 5.5h16"/><path d="M4 10h8M4 13.5h6M4 17h8"/><rect x="15" y="9" width="5" height="10" rx="1"/><path d="M16.8 11.8h1.4M16.8 14h1.4"/></svg>
       <span id="rail-team-badge" class="rail-badge hidden"></span>
+    </button>
+    <button class="rail-btn" data-rail-act="relay" title="接力：主屏与副屏双会话交替推进任务，隔离上下文防污染；与协作并行" aria-label="接力">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h5l2-4 3 8 2-4h6"/><circle cx="3.5" cy="12" r="1.2"/><circle cx="20.5" cy="12" r="1.2"/></svg>
     </button>
     <button class="rail-btn" data-rail-act="auto" title="自动化：定时（到点自己干活）与编排（按依赖顺序自动跑），无人值守" aria-label="自动化">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="13" r="7.5"/><path d="M12 9.5V13l2.5 2"/><path d="M5 3 2.5 5.5M19 3l2.5 2.5"/></svg>
@@ -329,6 +328,9 @@
         <!-- 协作模式统一菜单（单列模式清单） -->
         <div id="coop-menu" class="rt-menu coop-menu hidden"></div>
 
+        <!-- 权限档位三选一弹层（替代盲点循环，避免误切进「完全访问」） -->
+        <div id="accept-menu" class="rt-menu accept-menu hidden" role="menu" aria-label="权限档位"></div>
+
         <!-- 圆桌设置弹层（点「圆桌」后在协作菜单右方放出） -->
         <div id="rt-menu" class="rt-menu hidden"></div>
 
@@ -342,6 +344,7 @@
         <div id="cp-resizer" class="ui-resizer ui-resizer-h" title="拖动调整输入区高度&nbsp;&nbsp;双击恢复默认"></div>
 
         <footer id="composer">
+          <div id="queue-dock" class="queue-dock hidden"></div>
           <div id="image-tray" class="image-tray hidden"></div>
           <div id="ref-tray" class="ref-tray hidden"></div>
           <!-- Mods（Claude 兼容模式）元素树区域：AbovePrompt 常驻条（输入框上方） -->
@@ -856,8 +859,9 @@
                   <button id="relay-perm-go" class="rp-mini" type="button">去确认</button>
                 </div>
                 <p class="settings-hint">
-                  点「执行」让轮到的一方做完这一轮任务，完成后自动交棒，再点一次让另一方继续。
+                  点「开始接力」让轮到的一方做完这一轮任务，完成后自动交棒，再点一次让另一方继续。
                   两屏都是完整会话：可以使用工具、读写文件，写入与执行照常征询你的确认。
+                  需要多角色同场评审、拆单或挑错？<button id="relay-goto-collab" class="link-btn" type="button">去协作</button>
                 </p>
               </section>
               <section class="relay-turn-card">
@@ -2958,6 +2962,7 @@
 <script src="/static/app-browser.js"></script>
 <script src="/static/app-mods.js"></script>
 <!-- 操作过程时间线（思考行/工具行/过程框）：从 app.js 拆出的分区文件 -->
+<script src="/static/app-markdown.js"></script>
 <script src="/static/app-proc.js"></script>
 <!-- 消息导航条（minimap）：只定义函数，需排在 app.js 之前（app-chat.js 顶层就 new 主栏实例） -->
 <script src="/static/app-minimap.js"></script>

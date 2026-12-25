@@ -129,6 +129,9 @@ class Tool(abc.ABC):
     # 除写目标外还需一并留在工作目录内的路径参数（如 move_file 的 source）：
     # 「自动允许写入」档要求列出的每个字段都解析在工作目录内。
     guard_path_args: tuple[str, ...] = ()
+    # 延迟加载工具定义：True 时首轮不把完整 input_schema 塞进模型请求，
+    # 仅保留摘要目录，待 search_tools 命中或显式调用后再展开完整 schema。
+    defer_loading: bool = False
 
     # MCP 工具注解（to_schema 导出为 annotations 四布尔，语义见 MCP 规范）。
     # 默认值取规范的保守缺省；内置工具一律显式声明四值，接入的远程 MCP 工具
@@ -329,10 +332,22 @@ class ToolRegistry:
         wanted = set(names or ())
         return ToolRegistry([t for t in self._tools.values() if t.name in wanted])
 
-    def schemas(self) -> list[dict[str, Any]]:
-        if self._schema_cache is None:
-            self._schema_cache = [t.to_schema() for t in self._tools.values()]
-        return list(self._schema_cache)
+    def has_deferred(self) -> bool:
+        return any(getattr(t, "defer_loading", False) for t in self._tools.values())
+
+    def deferred_tools(self) -> list[Tool]:
+        return [t for t in self._tools.values() if getattr(t, "defer_loading", False)]
+
+    def schemas(self, unlocked: set[str] | None = None) -> list[dict[str, Any]]:
+        if not self.has_deferred():
+            if self._schema_cache is None:
+                self._schema_cache = [t.to_schema() for t in self._tools.values()]
+            return list(self._schema_cache)
+        allowed = unlocked or set()
+        return [
+            t.to_schema() for t in self._tools.values()
+            if not getattr(t, "defer_loading", False) or t.name in allowed
+        ]
 
     def __len__(self) -> int:
         return len(self._tools)
@@ -371,6 +386,53 @@ def truncate_output(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
     tail = text[-(limit // 2) :]
     note = f"\n\n... [output truncated, {len(text)} chars total] ...\n\n"
     return head + note + tail
+
+
+def spill_tool_output(
+    text: str,
+    *,
+    working_dir: Path | None,
+    call_id: str = "",
+    limit: int = MAX_OUTPUT_CHARS,
+) -> tuple[str, bool]:
+    """超长工具输出旁路落盘，返回 (裁剪后的摘要文本, 是否成功落盘)。
+
+    相比直接截断丢弃中间段落，落盘到 ``.skysheep/tool-outputs/`` 让模型可用
+    ``read_file`` / ``grep`` 按需取回被截断的中间内容；落盘失败或无工作目录时
+    透明退回 ``truncate_output``。
+    """
+    if len(text) <= limit:
+        return text, False
+    if working_dir is None or not working_dir.is_dir():
+        return truncate_output(text, limit), False
+    try:
+        root = working_dir / ".skysheep" / "tool-outputs"
+        root.mkdir(parents=True, exist_ok=True)
+        gi = working_dir / ".skysheep" / ".gitignore"
+        if not gi.exists():
+            gi.write_text("*\n", encoding="utf-8")
+        safe_id = "".join(c if c.isalnum() or c in "-_" else "_" for c in (call_id or "out"))[:48] or "out"
+        target = root / f"{safe_id}.txt"
+        if target.exists():
+            target = root / f"{safe_id}_{os.getpid()}.txt"
+        target.write_text(text, encoding="utf-8", errors="replace")
+        # 有界保留最新 60 份，避免长期运行把项目隐藏目录撑大
+        try:
+            files = sorted(root.glob("*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in files[60:]:
+                old.unlink(missing_ok=True)
+        except OSError:
+            pass
+        head = text[: limit // 2]
+        tail = text[-(limit // 2) :]
+        rel = f".skysheep/tool-outputs/{target.name}"
+        note = (
+            f"\n\n... [output truncated, {len(text)} chars total; full output saved to {rel} "
+            "— use read_file or grep to inspect omitted middle lines] ...\n\n"
+        )
+        return head + note + tail, True
+    except OSError:
+        return truncate_output(text, limit), False
 
 
 def require_working_dir(ctx: ToolContext) -> Path:

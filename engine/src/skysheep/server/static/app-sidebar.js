@@ -15,14 +15,17 @@ let classicViewGk = null;
 // 本机桌面端才拿得到跨项目会话列表（session.list all_projects）：首次探测后
 // 记住 true/false，远程端不再反复请求（false=项目区不放快聊/远程行）
 let classicQuickAvailable = null;
+let classicSeq = 0; // 经典视图渲染序号：防止慢回包在切到分组/搜索后覆盖列表
 
 async function refreshSessions(prefetched) {
   if (sessionSearchActive) return;
   // 分组视图：项目与合到一起，渲染走另一条路（见 refreshSessionsGrouped）
   if (sidebarView === "grouped") return refreshSessionsGrouped();
+  const seq = ++classicSeq;
   // prefetched：站内切换项目时已先取回，直接渲染（不经过网络等待，避免列表先清空）
   const { sessions, empty_count, archived_count, quick_sessions } =
     prefetched || await request("session.list");
+  if (seq !== classicSeq || sidebarView !== "classic" || sessionSearchActive) return;
   const ul = document.getElementById("session-list");
   ul.innerHTML = "";
   // 经典视图同样按家族块（└/⑂ 子跟随父）+ 保存序排（键 = 当前项目 id，
@@ -56,6 +59,7 @@ async function refreshSessions(prefetched) {
     // 「远程连接」列表：跨项目拉取后按项目过滤（本机桌面端才有 all_projects）
     const rid = classicViewGk.slice("remote:".length);
     const all = await request("session.list", { all_projects: 1 }).catch(() => null);
+    if (seq !== classicSeq || sidebarView !== "classic" || sessionSearchActive) return;
     const rlist = ((all && all.sessions) || []).filter((s) => String(s.project_id) === rid);
     const rOrdered = orderedSessionList(rlist, classicViewGk);
     lastGroupedListByGroup.set(classicViewGk, rOrdered); // 拖拽排序的家族归并数据源（commitSessionOrder 读）
@@ -78,8 +82,9 @@ async function refreshSessions(prefetched) {
     // 跨项目行点击的流程）
     const pid = classicViewGk.slice("proj:".length);
     const all = await request("session.list", { all_projects: 1 }).catch(() => null);
-    const plist = ((all && all.sessions) || []).filter((s) => String(s.project_id) === pid);
     const projs = ((await request("project.list").catch(() => null)) || {}).projects || [];
+    if (seq !== classicSeq || sidebarView !== "classic" || sessionSearchActive) return;
+    const plist = ((all && all.sessions) || []).filter((s) => String(s.project_id) === pid);
     const target = projs.find((p) => String(p.id) === pid);
     ul.innerHTML = "";
     if (!plist.length) {
@@ -262,6 +267,7 @@ function renderRailSessions(sessions) {
     const b = document.createElement("button");
     const active = s.id === currentSessionId;
     b.className = "rail-sess" + (active ? " active" : "");
+    b.dataset.sid = s.id;
     b.textContent = railInitial(s.title);
     b.title = (s.title || "(未命名)") + (active ? "（当前会话）" : "") + "  点击切换";
     b.onclick = () => {
@@ -270,6 +276,60 @@ function renderRailSessions(sessions) {
     };
     box.appendChild(b);
   });
+}
+
+/** 轻量同步侧栏与折叠窄栏的当前会话高亮（不触发 session.list / project.list）。
+    返回 true 表示已完成对齐；返回 false 表示目标行未渲染或分组视图需刷新，由调用方回落 refreshSessions()。 */
+function updateSidebarActiveHighlight(sid) {
+  if (sessionSearchActive) return true;
+  const target = sid != null && sid !== "" ? String(sid) : null;
+  const ul = document.getElementById("session-list");
+  let matchedListRow = null;
+  if (ul) {
+    ul.querySelectorAll("li[data-sid]").forEach((li) => {
+      const hit = target != null && String(li.dataset.sid) === target;
+      li.classList.toggle("sess-active", hit);
+      if (hit) matchedListRow = li;
+    });
+  }
+  const rail = document.getElementById("rail-sessions");
+  if (rail) {
+    rail.querySelectorAll("button.rail-sess").forEach((b) => {
+      const hit = target != null && b.dataset.sid != null && String(b.dataset.sid) === target;
+      b.classList.toggle("active", hit);
+      const suffix = "\u00a0\u00a0点击切换";
+      const curSuffix = "（当前会话）";
+      const baseTitle = (b.title || "").replace(curSuffix + suffix, suffix);
+      if (hit && baseTitle.endsWith(suffix) && !baseTitle.includes(curSuffix)) {
+        b.title = baseTitle.slice(0, -suffix.length) + curSuffix + suffix;
+      } else if (!hit) {
+        b.title = baseTitle;
+      }
+    });
+  }
+  if (sidebarView === "grouped") {
+    if (!ul) return false;
+    if (matchedListRow) {
+      let head = matchedListRow.previousElementSibling;
+      while (head && !head.classList.contains("pgroup-head")) {
+        head = head.previousElementSibling;
+      }
+      if (!head) return false;
+      const gkey = head.dataset.gkey != null ? String(head.dataset.gkey) : null;
+      ul.querySelectorAll(".pgroup-head").forEach((h) => {
+        h.classList.toggle("active", h === head);
+      });
+      lastGroupedHighlightKey = gkey;
+      return true;
+    }
+    return false;
+  }
+  if (!ul) return false;
+  if (!target || matchedListRow) return true;
+  if (classicViewGk && (classicViewGk === "quick" || classicViewGk.startsWith("remote:") || classicViewGk.startsWith("proj:"))) {
+    return true;
+  }
+  return false;
 }
 
 // ---------- 无障碍：侧栏列表行补键盘激活 ----------
@@ -472,6 +532,8 @@ function applySidebarView() {
 
 document.getElementById("view-toggle").onclick = () => {
   sidebarView = sidebarView === "grouped" ? "classic" : "grouped";
+  classicSeq++;
+  groupSeq++;
   classicViewGk = null; // 经典视图快聊态是视图内状态，切视图后随当前项目重置
   groupedClickGk = null; // 分组视图「点组头」的高亮同样是视图内状态
   applySidebarView();
@@ -515,7 +577,7 @@ async function refreshSessionsGrouped() {
     request("session.list", { all_projects: 1 }).catch(() => null),
     request("project.list").catch(() => ({ projects: [] })),
   ]);
-  if (seq !== groupSeq) return; // 已有更新的一轮在后面，别拿旧数据盖新
+  if (seq !== groupSeq || sidebarView !== "grouped" || sessionSearchActive) return; // 已有更新或已切视图/搜索，别拿旧数据盖新
   if (!listRes) {
     // 远程客户端拿不到跨项目列表（安全口径同 scope=all）：退回经典视图，
     // 偏好一并还原，免得远程端每次进来都要退一次

@@ -161,16 +161,15 @@ class AdversarialConfig(BaseModel):
 
 
 class AgentConfig(BaseModel):
-    """Agent 循环级行为（config.toml [agent]）。
-
-    现在只有计划锚点自检间隔：长任务每隔 N 步（一次带工具调用的迭代算
-    一步）把 todo 清单进度注入一次，提醒模型对照用户最初的目标自查漂移。
-    语义级漂移没有便宜的机械判据（步数/停滞是结构性的），用「定期拍计划」
-    代替在线检测；0 = 关。默认 6：多数任务 6 步内收尾，几乎无感；真跑偏的
-    长任务在第 6、12 步各被拍一次。
-    """
+    """Agent 循环级行为（config.toml [agent]）。"""
 
     drift_check_steps: int = Field(default=6, ge=0, le=100)
+    # 空闲会话后台子代理完成自动唤醒续轮（所有已派任务收尾且当前会话空闲时汇报汇总）
+    idle_wake_subagents: bool = True
+    # 轮次执行轨迹落盘（.skysheep/traces/<session_id>.jsonl，受单文件体积上限约束）
+    trace_turns: bool = True
+    # MCP 工具数超过阈值时自动启用延迟加载（search_tools 按需激活完整 schema；0 = 禁用）
+    mcp_defer_threshold: int = Field(default=8, ge=0, le=200)
 
 
 class RoutingConfig(BaseModel):

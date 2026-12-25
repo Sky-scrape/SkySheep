@@ -454,7 +454,7 @@ async def test_relay_v14_to_v15_migration_and_summarize(home, monkeypatch):
     store = await SessionStore(db_file).connect()
     try:
         cur = await store._db.execute("PRAGMA user_version")
-        assert int((await cur.fetchone())[0]) == SCHEMA_VERSION == 15
+        assert int((await cur.fetchone())[0]) == SCHEMA_VERSION == 16
         pair = await store.relay_pair_get("oldp")
         assert pair["handoff_mode"] == "align"
         assert pair["max_turns"] == 0

@@ -755,7 +755,34 @@ document.addEventListener("DOMContentLoaded", () => {
       relayDualScheduleSave();
     });
   }
+  const gotoCollab = relayEl("relay-goto-collab");
+  if (gotoCollab) {
+    gotoCollab.addEventListener("click", () => {
+      if (typeof openRightTab === "function") openRightTab("teamroom");
+    });
+  }
 });
+
+/** 从圆桌 / 对抗等协作结果一键带入接力总任务（只回填不自动开跑，让两条并行线顺畅衔接）。 */
+async function openRelayWithGoal(goalText) {
+  const clean = String(goalText || "").trim();
+  if (!clean) {
+    if (typeof addNotice === "function") addNotice("没有可带入接力的内容");
+    return;
+  }
+  if (typeof openRelayWorkbench === "function") openRelayWorkbench();
+  await relayDualOpen({ openPeer: true });
+  const goalEl = relayEl("relay-goal");
+  if (!goalEl) return;
+  const existing = goalEl.value.trim();
+  goalEl.value = existing ? `${existing}\n\n${clean}` : clean;
+  relayDualScheduleSave();
+  goalEl.focus();
+  goalEl.setSelectionRange(goalEl.value.length, goalEl.value.length);
+  if (typeof addNotice === "function") {
+    addNotice("已带入接力总任务：确认两屏任务后点「开始接力」即可。");
+  }
+}
 
 /** 交接门进度（后端 relay_pair_verify 帧）：看板状态行提示复述/核验进行到第几次。 */
 function relayOnVerify(frame) {

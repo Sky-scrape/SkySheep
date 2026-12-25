@@ -24,7 +24,8 @@ from skysheep.server.backend import _msg_brief
 _DERIVED = {"content", "id", "created_at"}
 
 # brief 里不是 Message 字段、而是派生出来的键
-_BRIEF_DERIVED = {"text", "images", "thinking", "thinking_ms"}
+# - tool_uses：由 content 里的 ToolUseBlock 派生（历史重放恢复过程时间线）
+_BRIEF_DERIVED = {"text", "images", "thinking", "thinking_ms", "tool_uses"}
 
 
 def test_every_message_field_has_a_brief_slot_or_explicit_derivation():
